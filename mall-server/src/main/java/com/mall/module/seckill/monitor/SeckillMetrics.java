@@ -6,6 +6,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
+import java.util.EnumMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -13,14 +17,28 @@ import java.util.concurrent.atomic.AtomicLong;
 @Component
 public class SeckillMetrics {
 
+    public enum OrderTransactionOutcome { CREATED, REUSED, FAILED }
+
     private final MeterRegistry registry;
     private final AtomicLong pendingMessages = new AtomicLong();
+    private final Counter ordersCommitted;
+    private final Map<OrderTransactionOutcome, Timer> orderTransactions = new EnumMap<>(OrderTransactionOutcome.class);
+    private final Timer stockUpdate;
+    private final Timer postUpdateToCommit;
 
     public SeckillMetrics(MeterRegistry registry) {
         this.registry = registry;
         Gauge.builder("mall.seckill.pending.messages", pendingMessages, AtomicLong::get)
                 .description("Pending seckill messages observed by this instance")
                 .register(registry);
+        ordersCommitted = Counter.builder("mall.seckill.orders.committed").register(registry);
+        for (OrderTransactionOutcome outcome : OrderTransactionOutcome.values()) {
+            orderTransactions.put(outcome, orderTimer("mall.seckill.order.transaction")
+                    .tag("outcome", outcome.name().toLowerCase(Locale.ROOT))
+                    .register(registry));
+        }
+        stockUpdate = orderTimer("mall.seckill.stock.update").register(registry);
+        postUpdateToCommit = orderTimer("mall.seckill.stock.post_update_to_commit").register(registry);
     }
 
     public void recordEntry(String outcome) {
@@ -28,6 +46,29 @@ public class SeckillMetrics {
                 .tag("outcome", outcome)
                 .register(registry)
                 .increment();
+    }
+
+    public void recordOrderCommitted() {
+        ordersCommitted.increment();
+    }
+
+    public void recordOrderTransaction(OrderTransactionOutcome outcome, long elapsedNanos) {
+        orderTransactions.get(outcome).record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void recordStockUpdate(long elapsedNanos) {
+        stockUpdate.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void recordPostUpdateToCommit(long elapsedNanos) {
+        postUpdateToCommit.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    private static Timer.Builder orderTimer(String name) {
+        return Timer.builder(name)
+                .publishPercentiles(0.99)
+                .distributionStatisticExpiry(Duration.ofSeconds(20))
+                .distributionStatisticBufferLength(3);
     }
 
     public void recordLua(long elapsedNanos) {

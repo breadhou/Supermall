@@ -14,6 +14,7 @@ import com.mall.module.seckill.entity.po.SeckillOrder;
 import com.mall.module.seckill.mapper.SeckillItemMapper;
 import com.mall.module.seckill.mapper.SeckillOrderMapper;
 import com.mall.module.seckill.monitor.SeckillMetrics;
+import com.mall.module.seckill.monitor.SeckillMetrics.OrderTransactionOutcome;
 import com.mall.module.seckill.redis.SeckillRedisStateService;
 import com.mall.module.user.entity.po.Address;
 import com.mall.module.user.mapper.AddressMapper;
@@ -97,11 +98,7 @@ public class SeckillConsumer {
                 return;
             }
 
-            OrderProcessResult result = new TransactionTemplate(transactionManager)
-                    .execute(status -> createOrderInTransaction(message));
-            if (result == null) {
-                throw new IllegalStateException("Seckill order transaction returned no result");
-            }
+            OrderProcessResult result = processOrder(message);
 
             // The transaction is committed at this point.  Keep the message
             // acknowledged if Redis is down; the pending scanner will repair
@@ -161,7 +158,28 @@ public class SeckillConsumer {
         }
     }
 
-    private OrderProcessResult createOrderInTransaction(SeckillMessage message) {
+    private OrderProcessResult processOrder(SeckillMessage message) {
+        OrderTransactionTiming timing = new OrderTransactionTiming();
+        long started = System.nanoTime();
+        OrderProcessResult result;
+        try {
+            result = new TransactionTemplate(transactionManager)
+                    .execute(status -> createOrderInTransaction(message, timing));
+            if (result == null) {
+                throw new IllegalStateException("Seckill order transaction returned no result");
+            }
+        } catch (RuntimeException exception) {
+            long completed = System.nanoTime();
+            recordOrderTransaction(OrderTransactionOutcome.FAILED, timing, started, completed);
+            throw exception;
+        }
+        long completed = System.nanoTime();
+        recordOrderTransaction(result.created() ? OrderTransactionOutcome.CREATED : OrderTransactionOutcome.REUSED,
+                timing, started, completed);
+        return result;
+    }
+
+    private OrderProcessResult createOrderInTransaction(SeckillMessage message, OrderTransactionTiming timing) {
         Long userId = message.getUserId();
         Long itemId = message.getSeckillItemId();
         Integer quantity = message.getQuantity();
@@ -219,7 +237,15 @@ public class SeckillConsumer {
             addressId = address.getId();
         }
 
-        int updated = seckillItemMapper.decrementStock(itemId, quantity);
+        int updated;
+        timing.stockUpdateCalled = true;
+        long updateStarted = System.nanoTime();
+        try {
+            updated = seckillItemMapper.decrementStock(itemId, quantity);
+        } finally {
+            timing.stockUpdateElapsedNanos = System.nanoTime() - updateStarted;
+        }
+        timing.stockUpdateReturnedAtNanos = System.nanoTime();
         if (updated != 1) {
             throw new IllegalStateException("Database seckill stock is insufficient");
         }
@@ -279,9 +305,38 @@ public class SeckillConsumer {
     }
 
     private void recordConsumer(boolean success, long started) {
-        if (metrics != null) {
-            metrics.recordConsumer(success, System.nanoTime() - started);
+        recordMetric(() -> metrics.recordConsumer(success, System.nanoTime() - started));
+    }
+
+    private void recordOrderTransaction(OrderTransactionOutcome outcome, OrderTransactionTiming timing,
+                                        long started, long completed) {
+        if (outcome == OrderTransactionOutcome.CREATED) {
+            recordMetric(() -> metrics.recordOrderCommitted());
         }
+        recordMetric(() -> metrics.recordOrderTransaction(outcome, completed - started));
+        if (timing.stockUpdateCalled) {
+            recordMetric(() -> metrics.recordStockUpdate(timing.stockUpdateElapsedNanos));
+        }
+        if (outcome == OrderTransactionOutcome.CREATED) {
+            recordMetric(() -> metrics.recordPostUpdateToCommit(completed - timing.stockUpdateReturnedAtNanos));
+        }
+    }
+
+    private void recordMetric(Runnable recording) {
+        if (metrics == null) {
+            return;
+        }
+        try {
+            recording.run();
+        } catch (RuntimeException exception) {
+            log.warn("Unable to record seckill consumer metric", exception);
+        }
+    }
+
+    private static class OrderTransactionTiming {
+        private boolean stockUpdateCalled;
+        private long stockUpdateElapsedNanos;
+        private long stockUpdateReturnedAtNanos;
     }
 
     private record OrderProcessResult(Long orderId, boolean created) {

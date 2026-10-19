@@ -19,20 +19,29 @@ import com.mall.common.utils.SnowflakeIdUtil;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
 
 import java.math.BigDecimal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -206,6 +215,127 @@ class SeckillConsumerTest {
     }
 
     // ---- idempotency and compatibility fallbacks --------------------------
+
+    @Test
+    void shouldCountOnlyNewCommittedOrders() throws Exception {
+        TransactionStatus status = mock(TransactionStatus.class);
+        when(transactionManager.getTransaction(any())).thenReturn(status);
+        when(redisStateService.claim(any())).thenReturn(1L);
+        when(seckillItemMapper.decrementStock(anyLong(), any())).thenReturn(1);
+        boolean[] committed = {false};
+        doAnswer(invocation -> {
+            verifyNoInteractions(metrics);
+            committed[0] = true;
+            return null;
+        }).when(transactionManager).commit(status);
+        doAnswer(invocation -> {
+            assertTrue(committed[0], "Commit must return before the new-order counter increments");
+            return null;
+        }).when(metrics).recordOrderCommitted();
+
+        consumer.consume(message(), channel, DELIVERY_TAG);
+
+        var order = inOrder(seckillItemMapper, orderMapper, orderItemMapper, seckillOrderMapper,
+                transactionManager, metrics, redisStateService, channel);
+        order.verify(seckillItemMapper).decrementStock(3L, 2);
+        order.verify(orderMapper).insert(any(Order.class));
+        order.verify(orderItemMapper).insert(any(OrderItem.class));
+        order.verify(seckillOrderMapper).insert(any(SeckillOrder.class));
+        order.verify(transactionManager).commit(status);
+        order.verify(metrics).recordOrderCommitted();
+        order.verify(metrics).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.CREATED), anyLong());
+        order.verify(metrics).recordStockUpdate(anyLong());
+        order.verify(metrics).recordPostUpdateToCommit(anyLong());
+        order.verify(redisStateService).finalizeSuccess(any(), eq(3600L));
+        order.verify(channel).basicAck(DELIVERY_TAG, false);
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+    }
+
+    @Test
+    void shouldNotCountReusedOrUnclaimedMessages() throws Exception {
+        when(redisStateService.claim(any())).thenReturn(1L, 0L, -1L);
+        when(seckillOrderMapper.selectOne(any())).thenReturn(new SeckillOrder().setOrderId(999L));
+
+        consumer.consume(message(), channel, DELIVERY_TAG);
+        consumer.consume(message(), channel, DELIVERY_TAG + 1);
+        consumer.consume(message(), channel, DELIVERY_TAG + 2);
+
+        verify(metrics, never()).recordOrderCommitted();
+        verify(metrics).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.REUSED), anyLong());
+        verify(metrics, never()).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.CREATED), anyLong());
+        verify(metrics, never()).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.FAILED), anyLong());
+        verify(metrics, never()).recordStockUpdate(anyLong());
+        verify(metrics, never()).recordPostUpdateToCommit(anyLong());
+        verify(transactionManager).commit(any());
+        verify(channel).basicAck(DELIVERY_TAG, false);
+        verify(channel).basicAck(DELIVERY_TAG + 1, false);
+        verify(channel).basicAck(DELIVERY_TAG + 2, false);
+    }
+
+    @Test
+    void shouldNotCountWhenCommitThrows() throws Exception {
+        when(redisStateService.claim(any())).thenReturn(1L);
+        when(seckillItemMapper.decrementStock(anyLong(), any())).thenReturn(1);
+        doThrow(new IllegalStateException("commit failed")).when(transactionManager).commit(any());
+
+        consumer.consume(message(), channel, DELIVERY_TAG);
+
+        verify(metrics, never()).recordOrderCommitted();
+        verify(metrics).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.FAILED), anyLong());
+        verify(metrics).recordStockUpdate(anyLong());
+        verify(metrics, never()).recordPostUpdateToCommit(anyLong());
+        verify(redisStateService, never()).finalizeSuccess(any(), anyLong());
+        verify(channel).basicNack(DELIVERY_TAG, false, false);
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"committed", "transaction", "stock", "tail", "consumer"})
+    void shouldStillFinalizeAndAckWhenMetricsThrows(String failingMetric) throws Exception {
+        when(redisStateService.claim(any())).thenReturn(1L);
+        when(seckillItemMapper.decrementStock(anyLong(), any())).thenReturn(1);
+        RuntimeException failure = new IllegalStateException("metrics unavailable");
+        switch (failingMetric) {
+            case "committed" -> doThrow(failure).when(metrics).recordOrderCommitted();
+            case "transaction" -> doThrow(failure).when(metrics).recordOrderTransaction(any(), anyLong());
+            case "stock" -> doThrow(failure).when(metrics).recordStockUpdate(anyLong());
+            case "tail" -> doThrow(failure).when(metrics).recordPostUpdateToCommit(anyLong());
+            case "consumer" -> doThrow(failure).when(metrics).recordConsumer(anyBoolean(), anyLong());
+            default -> throw new IllegalArgumentException(failingMetric);
+        }
+
+        assertDoesNotThrow(() -> consumer.consume(message(), channel, DELIVERY_TAG));
+
+        verify(transactionManager).commit(any());
+        verify(metrics).recordOrderCommitted();
+        verify(metrics).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.CREATED), anyLong());
+        verify(metrics).recordStockUpdate(anyLong());
+        verify(metrics).recordPostUpdateToCommit(anyLong());
+        verify(redisStateService).finalizeSuccess(any(), eq(3600L));
+        verify(channel).basicAck(DELIVERY_TAG, false);
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+    }
+
+    @Test
+    void shouldPreserveBusinessFailureWhenMetricsThrows() throws Exception {
+        when(redisStateService.claim(any())).thenReturn(1L);
+        when(seckillItemMapper.decrementStock(anyLong(), any()))
+                .thenThrow(new IllegalStateException("stock update failed"));
+        doThrow(new IllegalStateException("metrics unavailable"))
+                .when(metrics).recordOrderTransaction(any(), anyLong());
+        doThrow(new IllegalStateException("legacy metrics unavailable"))
+                .when(metrics).recordConsumer(anyBoolean(), anyLong());
+
+        assertDoesNotThrow(() -> consumer.consume(message(), channel, DELIVERY_TAG));
+
+        verify(transactionManager).rollback(any());
+        verify(metrics).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.FAILED), anyLong());
+        verify(metrics).recordStockUpdate(anyLong());
+        verify(metrics, never()).recordPostUpdateToCommit(anyLong());
+        verify(metrics, never()).recordOrderCommitted();
+        verify(redisStateService, never()).finalizeSuccess(any(), anyLong());
+        verify(channel).basicNack(DELIVERY_TAG, false, false);
+    }
 
     @Test
     void consume_shouldReuseExistingOrderWhenSeckillOrderAlreadyExists() throws Exception {
