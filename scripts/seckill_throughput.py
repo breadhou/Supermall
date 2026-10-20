@@ -430,8 +430,8 @@ def _attempts(directory, plan, tokens):
             elapsed = _integer(row["elapsed"])
             offset = (_integer(row["timeStamp"]) - origin) / 1000
             stage = next((s["stage"] for s in plan["steps"] if s["startOffsetSeconds"] <= offset
-                          < s["startOffsetSeconds"] + s["durationSeconds"]), None)
-            _require(stage is not None and elapsed >= 0, "OUTSIDE_STAGE")
+                          < s["startOffsetSeconds"] + s["durationSeconds"]), "outside-window")
+            _require(elapsed >= 0, "INVALID_JTL")
             _require(row["success"] in ("true", "false"), "INVALID_JTL")
             accepted = row["success"] == "true" and re.fullmatch(r"2[0-9]{2}", row["responseCode"]) is not None
             attempts[user] = dict(stage=stage, accepted=accepted)
@@ -469,8 +469,10 @@ def verify_run(run_directory: Path, environment: Mapping[str, str]) -> dict:
         report.update(runId=fixture["runId"], itemId=fixture["itemId"])
         plan = _plan(directory, fixture)
         stages = [dict(stage=s["stage"], **{key: 0 for key in STAGE_FIELDS if key != "stage"}) for s in plan["steps"]]
-        stage_map = {s["stage"]: s for s in stages}
         attempts = _attempts(directory, plan, _tokens(directory, plan))
+        if any(attempt["stage"] == "outside-window" for attempt in attempts.values()):
+            stages.append(dict(stage="outside-window", **{key: 0 for key in STAGE_FIELDS if key != "stage"}))
+        stage_map = {s["stage"]: s for s in stages}
         report["apiAttempted"] = len(attempts)
         report["apiAccepted"] = sum(row["accepted"] for row in attempts.values())
         report["entryFailed"] = report["apiAttempted"] - report["apiAccepted"]

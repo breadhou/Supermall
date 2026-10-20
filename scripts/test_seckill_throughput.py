@@ -232,6 +232,38 @@ class ThroughputTests(unittest.TestCase):
         self.assertEqual("1", rows[1]["finalEntryFailedOnly"])
         self.assertEqual(0, report["missing"])
 
+    def test_tail_attempt_is_reconciled_outside_formal_stages_in_either_csv_order(self):
+        tail_user = "9100000000000000002"
+        tail_order = "8200000000000000002"
+        self.db.seckill.append(["8300000000000000002", tail_user, IDS["itemId"], tail_order])
+        self.db.orders.append([tail_order, tail_user, "PENDING"])
+        self.db.items.append(["8400000000000000002", tail_order, IDS["skuId"], "1"])
+        self.db.stock[0][3] = "0"
+        self.redis.values.update({self.prefix + "stock": "0", self.prefix + "result:" + tail_user: "1"})
+        formal = (1700000001000, "p-one", "200", "true")
+        tail = (1700000021000, "p-two", "200", "true")
+        for requests in ((tail, formal), (formal, tail)):
+            with self.subTest(tail_first=requests[0] == tail):
+                self.jtl(requests)
+                report = self.verify()
+                self.assertTrue(report["consistent"], report["errors"])
+                self.assertEqual(2, report["apiAttempted"])
+                self.assertEqual(2, report["apiAccepted"])
+                self.assertEqual(2, report["dbOrders"])
+                self.assertEqual(3, report["dbQuantity"])
+                self.assertEqual(0, report["dbStock"])
+                self.assertEqual(0, report["redisStock"])
+                self.assertEqual(2, report["redisSuccess"])
+                self.assertEqual(2, report["finalSuccess"])
+                self.assertEqual(0, report["entryFailed"])
+                with (self.run / "final-outcomes-by-stage.csv").open(newline="", encoding="utf-8") as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual(["step-01", "step-02", "outside-window"], [r["stage"] for r in rows])
+                self.assertEqual(["1", "0", "1"], [r["apiAttempted"] for r in rows])
+                self.assertEqual(["1", "0", "1"], [r["apiAccepted"] for r in rows])
+                self.assertEqual(["1", "0", "1"], [r["finalSuccess"] for r in rows])
+                self.assertEqual(["0", "0", "0"], [r["entryFailed"] for r in rows])
+
     def test_failed_entry_with_committed_order_is_reconciled(self):
         self.jtl([(1700000001000, "p-one", "Non HTTP response code", "false")])
         report = self.verify()
