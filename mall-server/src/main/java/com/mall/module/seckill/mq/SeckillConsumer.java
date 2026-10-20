@@ -237,6 +237,34 @@ public class SeckillConsumer {
             addressId = address.getId();
         }
 
+        Long orderId = SnowflakeIdUtil.nextId();
+        BigDecimal totalAmount = seckillPrice.multiply(BigDecimal.valueOf(quantity));
+
+        Order order = new Order()
+                .setId(orderId)
+                .setOrderNo(String.valueOf(orderId))
+                .setUserId(userId)
+                .setAddressId(addressId)
+                .setTotalAmount(totalAmount)
+                .setStatus("PENDING");
+        OrderItem orderItem = new OrderItem()
+                .setId(SnowflakeIdUtil.nextId())
+                .setOrderId(orderId)
+                .setSkuId(skuId)
+                .setPrice(seckillPrice)
+                .setQuantity(quantity);
+        SeckillOrder seckillOrder = new SeckillOrder()
+                .setId(SnowflakeIdUtil.nextId())
+                .setUserId(userId)
+                .setSeckillItemId(itemId)
+                .setOrderId(orderId);
+        OrderProcessResult result = new OrderProcessResult(orderId, true);
+
+        orderMapper.insert(order);
+        orderItemMapper.insert(orderItem);
+        seckillOrderMapper.insert(seckillOrder);
+
+        // Hold the hot stock-row lock only for the conditional update and commit.
         int updated;
         timing.stockUpdateCalled = true;
         long updateStarted = System.nanoTime();
@@ -250,34 +278,7 @@ public class SeckillConsumer {
             throw new IllegalStateException("Database seckill stock is insufficient");
         }
 
-        Long orderId = SnowflakeIdUtil.nextId();
-        BigDecimal totalAmount = seckillPrice.multiply(BigDecimal.valueOf(quantity));
-
-        Order order = new Order()
-                .setId(orderId)
-                .setOrderNo(String.valueOf(orderId))
-                .setUserId(userId)
-                .setAddressId(addressId)
-                .setTotalAmount(totalAmount)
-                .setStatus("PENDING");
-        orderMapper.insert(order);
-
-        OrderItem orderItem = new OrderItem()
-                .setId(SnowflakeIdUtil.nextId())
-                .setOrderId(orderId)
-                .setSkuId(skuId)
-                .setPrice(seckillPrice)
-                .setQuantity(quantity);
-        orderItemMapper.insert(orderItem);
-
-        SeckillOrder seckillOrder = new SeckillOrder()
-                .setId(SnowflakeIdUtil.nextId())
-                .setUserId(userId)
-                .setSeckillItemId(itemId)
-                .setOrderId(orderId);
-        seckillOrderMapper.insert(seckillOrder);
-
-        return new OrderProcessResult(orderId, true);
+        return result;
     }
 
     private void validateMessage(SeckillMessage message) {

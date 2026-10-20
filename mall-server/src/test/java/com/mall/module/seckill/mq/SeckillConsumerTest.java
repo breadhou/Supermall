@@ -210,14 +210,19 @@ class SeckillConsumerTest {
         consumer.consume(message(), channel, DELIVERY_TAG);
 
         verify(channel).basicNack(DELIVERY_TAG, false, false);
-        verify(orderMapper, never()).insert(any(Order.class));
+        verify(orderMapper).insert(any(Order.class));
+        verify(orderItemMapper).insert(any(OrderItem.class));
+        verify(seckillOrderMapper).insert(any(SeckillOrder.class));
+        verify(transactionManager).rollback(any());
+        verify(redisStateService, never()).finalizeSuccess(any(), anyLong());
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(metrics).recordConsumer(eq(false), anyLong());
     }
 
     // ---- idempotency and compatibility fallbacks --------------------------
 
     @Test
-    void shouldCountOnlyNewCommittedOrders() throws Exception {
+    void shouldWriteAllOrderRowsBeforeConditionalStockUpdate() throws Exception {
         TransactionStatus status = mock(TransactionStatus.class);
         when(transactionManager.getTransaction(any())).thenReturn(status);
         when(redisStateService.claim(any())).thenReturn(1L);
@@ -237,10 +242,10 @@ class SeckillConsumerTest {
 
         var order = inOrder(seckillItemMapper, orderMapper, orderItemMapper, seckillOrderMapper,
                 transactionManager, metrics, redisStateService, channel);
-        order.verify(seckillItemMapper).decrementStock(3L, 2);
         order.verify(orderMapper).insert(any(Order.class));
         order.verify(orderItemMapper).insert(any(OrderItem.class));
         order.verify(seckillOrderMapper).insert(any(SeckillOrder.class));
+        order.verify(seckillItemMapper).decrementStock(3L, 2);
         order.verify(transactionManager).commit(status);
         order.verify(metrics).recordOrderCommitted();
         order.verify(metrics).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.CREATED), anyLong());
