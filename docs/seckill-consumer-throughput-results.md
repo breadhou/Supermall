@@ -32,6 +32,8 @@ native helper   8ce4a8230040025fd9d7ceaa935e2466446fc27896330cb4406c550c661226c0
 
 历史冻结清单有两个已知缺口：基线最初的 8 工具清单漏列 observer，优化版清单的 `configuration` 为 null。没有修改这些历史工件；九轮逐次保存的运行证明补齐 observer、夹具 helper 等共 10 个工具哈希、非敏感环境/YAML/JVM 指纹及实际 Hikari 32、Rabbit 8×100、指标单位。两版共用经审查的 runner JSON 整数修复，不能拿历史 runner 哈希当作实际运行版本。最终冻结证明中当前 202 个源码/资源仍全部匹配优化版。
 
+2026-10-22 终审后交付工具另补三项：按实际尝试的全新用户分批查父订单（含入口失败，排除未用储备）、实际到达率超出 95%—105% 时判测量无效，以及预热前在 15 秒内取得首条完整有效的同商品锁样本并确认采样进程存活。九轮实验仍使用各自保存且两版相同的旧工具版本；交付工具已不同于实验版本，历史清单与官方结果均未重写。补充只读审计不重跑负载，也不改变三轮官方超时无效判定。
+
 运行横跨 10-21 与 10-22，期间发生账户额度与用户网络暂停；未随机化运行顺序，也未冻结背景负载与缓存状态。固定配置和工具减少了变量，但不构成隔离因果证明。
 
 ## 夹具、窗口与判定方法
@@ -126,7 +128,7 @@ B40 严格稳定性只失败于峰值 72>40，实际均值增长为 −5.769334�
 
 B160、OS、O80 原官方快照分别仍有 pending 17,553 / 4,019 / 306，保留 `FOREIGN_ORDER_ASSOCIATION`、`ORDER_INTEGRITY`、`RESULT_ORDER_MISMATCH`、`STOCK_MISMATCH` 等在途快照错误类别及未完成记录。没有延长原期限、删除样本、手工补偿或改判。
 
-独立后续只读审计在新目录执行，并核对原 `consistency.json`、`summary.csv` 前后哈希不变。下表各行均满足订单数=SUM(quantity)=Redis SUCCESS，初始 1,000,000−数量=DB 库存=Redis 库存，重复/孤儿/缺失/pending/未完成和主/DLQ 队列均为 0，错误列表为空。
+独立后续只读审计在新目录执行，并核对原 `consistency.json`、`summary.csv` 前后哈希不变。下表各行均满足订单数=SUM(quantity)=Redis SUCCESS，初始 1,000,000−数量=DB 库存=Redis 库存，已覆盖的重复/孤儿/缺失/pending/未完成和主/DLQ 队列均为 0，错误列表为空。原 oracle 未覆盖无明细且无秒杀关联的孤立父订单，该范围由以下实验后补充审计单独核对。
 
 | 运行 | 证据 / 审计时间 UTC | 订单=数量=SUCCESS | 取消 | DB=Redis 库存 |
 |---|---|---:|---:|---:|
@@ -142,19 +144,27 @@ B160、OS、O80 原官方快照分别仍有 pending 17,553 / 4,019 / 306，保�
 
 这些后续证据只证明最终存储恢复一致；三轮官方 `measurementValid/correctnessPassed/stablePassed` 仍全部为 false。优化版应用日志固定 SQL/事务/消费者错误类别的匹配计数为 0，也不足以确定取消原因。
 
+10-22 终审补充审计仅执行原生 MySQL SELECT，按九轮实际尝试的 **179,230** 名全新用户核对父订单，并保留商品/SKU 关联检查；用户集合跨轮无重叠，未使用储备用户排除。审计时父订单、秒杀记录、明细均共 **131,211** 行，每轮孤立父订单、缺明细、缺父记录、孤立明细、重复和外来关联均为 0；数量与库存逐轮匹配六轮官方终态及 B160/OS/O80 的独立后续审计。这补齐审计时点的父订单范围，不把原在途快照改为一致。
+
+保存的九份 `locks.csv` 均可完整解析且无无效字段/异商品样本，首条有效样本早于正式发压 **2.522–4.178 秒**，正式窗口内均有可读样本。历史记录未保存预热调用时刻，不能据此推断样本早于旧预热，也不能重建当时采样进程存活状态；交付版在预热/发压前的实时门禁由 orchestration 回归覆盖。17 个保存阶段中仅中断 B20 的实际到达率在容差外（9.43/20 req/s），它原已无效，其余 16 个在带内。补充审计前后 **652** 个原文件哈希不变，未重写摘要或重跑负载。
+
+补充安全汇总及前后哈希位于本机忽略目录 `jmeter/runs/throughput-comparison-20261020-145322-task5/final-fixes/`：`supplemental-audit.json`、`original-hashes-before.json`、`original-hashes-after.json`；原始用户/JWT/JTL 只在内存读取所需关联，公开报告只含上述汇总。
+
 ## 交付验证与证据索引
 
 2026-10-22 使用 PowerShell 7、JAVA_HOME=`D:/jdks/openjdk-22.0.2` 执行 IDEA Maven 3.9.16 的默认 `package`，起始 `10:42:47.5286227Z`，18:43:24 +08 完成，exit 0 / BUILD SUCCESS（34.336 s）。只统计起始之后新生成 Surefire XML：**262 测试 / 40 类，0 失败 / 0 错误 / 0 跳过**；common 10/1、security 16/3、infra 6/2、server 230/34。默认发现规则不含 `*DatabaseIT`，本次没有把旧 IT 报告加入这些数字。
 
-下列已通过检查对应当前未变源码/工具，按日期复用，没有为重造证据再跑：
+生产源码和 observer 未变，以下对应检查按日期复用；两组修改过的工具已在 10-22 完整重跑：
 
 | 检查 | 日期 | 结果与证据 |
 |---|---|---|
 | 消费者与指标 focused | 10-20 | 33/33，0 失败/错误/跳过；`task-6-unit-green.log` |
 | 显式真实 MySQL IT | 10-20 | 7/7，**0 跳过**；`task-6-it-green.log`，事务原子性、失败回滚和同库存行并发屏障；Redis/MQ 仅在边界 mock |
-| fixture/preflight/数量 oracle | 10-20 | 21/21；`jmeter/runs/task4a-tail-suite-green.txt` |
+| fixture/preflight/数量 oracle | 10-22 | 25/25，8.014 s；`final-fixes/oracle-full.log`，含真实 SQL 父订单与 512 人批次回归 |
 | 结果 observer | 10-19 | 8/8；`jmeter/runs/task4b-observer-green.txt` |
-| runner/monitor/汇总 | 10-20 | 32/32，含真实 PlanOnly JSON→oracle 回归；`jmeter/runs/task4b-live-fixround1-full.log` |
+| runner/monitor/汇总 | 10-22 | 34/34，295.482 s；`final-fixes/saturation-full.log`，含到达率上下界及首条锁样本门禁回归 |
+
+脚本检查合计 67 项，其中 10-22 新运行 59 项，10-19 observer 复用 8 项。表内 `final-fixes/` 相对上述 comparison 根目录。默认构建记录位于该根下 `task8-delivery/package.log`；前期 `task-6-unit-green.log`、`task-6-it-green.log` 及审查/初始快照的持久本机归档位置为该根下 `sdd-evidence/`（最终验收后由根控制器复制并核验）；observer 证据仍为 `jmeter/runs/task4b-observer-green.txt`。
 
 Maven 输出仍有既有 Mockito/JDK 动态自挂载警告和预期失败路径堆栈；不影响上述退出结果，本轮未改依赖或 JVM 参数。独立审查已覆盖事务、提交后 Redis/ACK、指标失败隔离与运行证据；Task 7 的 Timer 窗口措辞问题已在本报告改为“最后 60 秒”。
 

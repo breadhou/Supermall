@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -78,7 +79,7 @@ class MysqlBoundary:
                 raise AssertionError("seckill rows must be item scoped")
             rows = self.seckill
         elif "FROM `order`" in sql:
-            if IDS["itemId"] not in sql or IDS["skuId"] not in sql:
+            if "user_id IN (" not in sql and (IDS["itemId"] not in sql or IDS["skuId"] not in sql):
                 raise AssertionError("orders must be scoped through item/owned SKU")
             rows = self.orders
         elif "FROM order_item" in sql:
@@ -294,6 +295,71 @@ class ThroughputTests(unittest.TestCase):
         report = self.verify()
         self.assertTrue(report["consistent"])
         self.assertEqual(1, report["finalCancelled"])
+
+    def sql_database(self):
+        """Execute the production selection over actual rows, not preselected responses."""
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript('''
+            CREATE TABLE seckill_item(id TEXT, sku_id TEXT, activity_id TEXT, stock INTEGER);
+            CREATE TABLE seckill_order(id TEXT, user_id TEXT, seckill_item_id TEXT, order_id TEXT);
+            CREATE TABLE `order`(id TEXT, user_id TEXT, status TEXT);
+            CREATE TABLE order_item(id TEXT, order_id TEXT, sku_id TEXT, quantity INTEGER);
+        ''')
+        for table, rows in (("seckill_item", self.db.stock), ("seckill_order", self.db.seckill),
+                            ("`order`", self.db.orders), ("order_item", self.db.items)):
+            db.executemany("INSERT INTO " + table + " VALUES (" + ",".join("?" for _ in rows[0]) + ")", rows)
+        boundary = self.db
+        def query(argv, **kwargs):
+            sql = kwargs["input"]
+            if "information_schema" in sql:
+                return boundary(argv, **kwargs)
+            rows = db.execute(sql).fetchall()
+            return subprocess.CompletedProcess(argv, 0, "\n".join("\t".join(map(str, r)) for r in rows), "")
+        self.stack.enter_context(patch.object(self.target.subprocess, "run", query))
+        return db
+
+    def test_sql_selection_detects_isolated_parent_for_failed_attempt(self):
+        db = self.sql_database()
+        db.execute("DELETE FROM seckill_order")
+        db.execute("DELETE FROM order_item")
+        db.execute("UPDATE seckill_item SET stock=3")
+        self.jtl([(1700000001000, "p-one", "500", "false")])
+        self.redis.values.update({self.prefix + "stock": "3", self.prefix + "result:" + UID: "-1"})
+        report = self.verify()
+        self.assertFalse(report["consistent"])
+        self.assertEqual(1, report["dbOrders"])
+        self.assertIn("FOREIGN_ORDER_ASSOCIATION", report["errors"])
+
+    def test_sql_selection_detects_extra_parent_beside_success(self):
+        db = self.sql_database()
+        db.execute("INSERT INTO `order` VALUES (?, ?, 'PENDING')", ("8200000000000000002", UID))
+        report = self.verify()
+        self.assertFalse(report["consistent"])
+        self.assertEqual(2, report["dbOrders"])
+
+    def test_sql_selection_excludes_unused_buffer_and_unrelated_history(self):
+        db = self.sql_database()
+        db.executemany("INSERT INTO `order` VALUES (?, ?, 'PENDING')", [
+            ("8200000000000000002", "9100000000000000003"),
+            ("8200000000000000003", "9100000000000000099")])
+        db.execute("INSERT INTO order_item VALUES ('8400000000000000099', '8200000000000000003', '999', 1)")
+        db.execute("INSERT INTO seckill_order VALUES ('8300000000000000099', '9100000000000000099', '999', '8200000000000000003')")
+        report = self.verify()
+        self.assertTrue(report["consistent"], report["errors"])
+        self.assertEqual(1, report["dbOrders"])
+
+    def test_sql_selection_batches_attempted_users_without_duplicate_parents(self):
+        db = self.sql_database()
+        users = [str(int(UID) + i) for i in range(513)]
+        db.execute("INSERT INTO `order` VALUES (?, ?, 'PENDING')", ("8200000000000000002", users[-1]))
+        selections = []
+        db.set_trace_callback(selections.append)
+        _, _, orders, _ = self.target._database_state(self.target._Mysql(ENV), IDS, users)
+        self.assertEqual([OID, "8200000000000000002"], sorted(row[0] for row in orders))
+        batches = [sql.split("user_id IN (")[1].split(")")[0].split(",")
+                   for sql in selections if "WHERE user_id IN (" in sql]
+        self.assertEqual([512, 1], list(map(len, batches)))
 
     def test_duplicate_attempt_foreign_url_unmapped_path_are_rejected_with_evidence(self):
         variants = [ [(1700000001000, "p-one", "200", "true")] * 2,

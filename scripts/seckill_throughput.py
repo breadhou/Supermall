@@ -439,7 +439,7 @@ def _attempts(directory, plan, tokens):
     return attempts
 
 
-def _database_state(client, fixture):
+def _database_state(client, fixture, attempted_users):
     item, sku, activity = (fixture[k] for k in ("itemId", "skuId", "activityId"))
     stock = client.query("SELECT CAST(id AS CHAR), CAST(sku_id AS CHAR), CAST(activity_id AS CHAR), stock "
                          "FROM seckill_item WHERE id=" + item + ";", 4)
@@ -449,8 +449,17 @@ def _database_state(client, fixture):
                            "CAST(order_id AS CHAR) FROM seckill_order WHERE seckill_item_id=" + item + ";", 4)
     owned = "SELECT order_id FROM seckill_order WHERE seckill_item_id=" + item
     own_details = "SELECT order_id FROM order_item WHERE sku_id=" + sku
+    # Fresh attempted users also own parents whose child INSERTs never completed.
+    # Reserve actors are deliberately excluded; retain item/SKU links independently.
+    users = [_id(uid) for uid in attempted_users]
     orders = client.query("SELECT CAST(id AS CHAR), CAST(user_id AS CHAR), status FROM `order` WHERE id IN ("
                           + owned + ") OR id IN (" + own_details + ");", 3)
+    orders_by_id = {row[0]: row for row in orders}
+    for start in range(0, len(users), 512):
+        rows = client.query("SELECT CAST(id AS CHAR), CAST(user_id AS CHAR), status FROM `order` WHERE user_id IN ("
+                            + ",".join(users[start:start + 512]) + ");", 3)
+        orders_by_id.update((row[0], row) for row in rows)
+    orders = list(orders_by_id.values())
     items = client.query("SELECT CAST(id AS CHAR), CAST(order_id AS CHAR), CAST(sku_id AS CHAR), quantity "
                          "FROM order_item WHERE sku_id=" + sku + " OR order_id IN (" + owned + ");", 4)
     return remaining, seckill, orders, items
@@ -483,7 +492,7 @@ def verify_run(run_directory: Path, environment: Mapping[str, str]) -> dict:
             stage["entryFailed"] += int(not attempt["accepted"])
         client = _Mysql(environment)
         client.readiness()
-        stock, seckill, orders, items = _database_state(client, fixture)
+        stock, seckill, orders, items = _database_state(client, fixture, attempts)
         report["dbStock"] = stock
         report["dbOrders"] = len(orders)
         by_user, by_order, seen_seckill = {}, {}, set()
