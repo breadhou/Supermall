@@ -424,6 +424,15 @@ class ThroughputTests(unittest.TestCase):
         self.assertNotIn("SECRET", str(caught.exception))
         self.assertNotIn("UPDATE", self.db.calls[-1][1]["input"])
 
+    def test_prepare_bucket_fixture_splits_odd_stock_in_the_same_transaction(self):
+        (self.run / "fixture.json").unlink()
+        fixture = self.target.prepare_fixture(self.run, "bucket4a", 7, ENV, stock_buckets=True)
+        self.assertEqual(4, fixture["stockBuckets"])
+        item = fixture["itemId"]
+        sql = self.db.calls[-1][1]["input"]
+        self.assertIn(f"VALUES ({item},0,2), ({item},1,2), ({item},2,2), ({item},3,1);", sql)
+        self.assertLess(sql.index("INSERT INTO seckill_stock_bucket"), sql.index("COMMIT"))
+
     def test_non_innodb_or_incomplete_unique_index_refuses_prepare(self):
         (self.run / "fixture.json").unlink()
         for engines, indexes in (([[t, "MyISAM" if t == "order_item" else e] for t, e in self.db.engines], self.db.indexes),

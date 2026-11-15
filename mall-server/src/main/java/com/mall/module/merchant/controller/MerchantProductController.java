@@ -1,10 +1,13 @@
 package com.mall.module.merchant.controller;
 
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.result.Result;
 import com.mall.module.merchant.entity.dto.MerchantProductDTO;
+import com.mall.module.merchant.entity.dto.MerchantProductPageDTO;
 import com.mall.module.merchant.entity.vo.MerchantProductVO;
 import com.mall.module.merchant.service.MerchantProductService;
 import jakarta.validation.Valid;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -20,6 +23,13 @@ public class MerchantProductController {
 
     public MerchantProductController(MerchantProductService merchantProductService) {
         this.merchantProductService = merchantProductService;
+    }
+
+    @GetMapping
+    public Result<Page<MerchantProductVO>> listProducts(@Valid MerchantProductPageDTO dto) {
+        Result<Page<MerchantProductVO>> result = Result.build();
+        result.success(merchantProductService.listProducts(dto));
+        return result;
     }
 
     @PostMapping

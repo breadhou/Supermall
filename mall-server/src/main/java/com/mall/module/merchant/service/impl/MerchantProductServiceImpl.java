@@ -1,10 +1,12 @@
 package com.mall.module.merchant.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
 import com.mall.module.merchant.entity.dto.MerchantProductDTO;
+import com.mall.module.merchant.entity.dto.MerchantProductPageDTO;
 import com.mall.module.merchant.entity.vo.MerchantProductVO;
 import com.mall.module.merchant.service.MerchantProductService;
 import com.mall.module.product.entity.po.Product;
@@ -19,7 +21,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
 public class MerchantProductServiceImpl implements MerchantProductService {
@@ -34,6 +38,30 @@ public class MerchantProductServiceImpl implements MerchantProductService {
     public MerchantProductServiceImpl(ProductMapper productMapper, ProductSkuMapper productSkuMapper) {
         this.productMapper = productMapper;
         this.productSkuMapper = productSkuMapper;
+    }
+
+    @Override
+    public Page<MerchantProductVO> listProducts(MerchantProductPageDTO dto) {
+        Long merchantId = currentMerchantId();
+        String status = resolveStatus(dto.getStatus(), null);
+        Page<Product> page = new Page<>(dto.getPageNum(), dto.getPageSize());
+        productMapper.selectPage(page, new LambdaQueryWrapper<Product>()
+                .eq(Product::getMerchantId, merchantId)
+                .eq(status != null, Product::getStatus, status)
+                .orderByDesc(Product::getCreatedAt)
+                .orderByDesc(Product::getId));
+        Page<MerchantProductVO> result = new Page<>(page.getCurrent(), page.getSize(), page.getTotal());
+        if (page.getRecords().isEmpty()) {
+            return result;
+        }
+        List<Long> ids = page.getRecords().stream().map(Product::getId).toList();
+        Map<Long, List<ProductSku>> skus = productSkuMapper.selectList(
+                new LambdaQueryWrapper<ProductSku>().in(ProductSku::getProductId, ids))
+                .stream().collect(Collectors.groupingBy(ProductSku::getProductId));
+        result.setRecords(page.getRecords().stream()
+                .map(product -> toVO(product, skus.getOrDefault(product.getId(), List.of())))
+                .toList());
+        return result;
     }
 
     @Override
@@ -165,6 +193,10 @@ public class MerchantProductServiceImpl implements MerchantProductService {
     private MerchantProductVO toVO(Product product) {
         List<ProductSku> skus = productSkuMapper.selectList(
                 new LambdaQueryWrapper<ProductSku>().eq(ProductSku::getProductId, product.getId()));
+        return toVO(product, skus);
+    }
+
+    private MerchantProductVO toVO(Product product, List<ProductSku> skus) {
         List<MerchantProductVO.SkuVO> skuVOs = new ArrayList<>(skus.size());
         for (ProductSku sku : skus) {
             skuVOs.add(new MerchantProductVO.SkuVO()

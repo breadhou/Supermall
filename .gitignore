@@ -39,6 +39,7 @@ build/
 ### Mac OS ###
 .DS_Store
 /CLAUDE.md
+/.env
 
 ### JMeter 压测输出（保留测试计划和示例文件）
 jmeter/*.csv

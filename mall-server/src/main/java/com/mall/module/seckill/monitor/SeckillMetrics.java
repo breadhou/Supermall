@@ -25,6 +25,10 @@ public class SeckillMetrics {
     private final Map<OrderTransactionOutcome, Timer> orderTransactions = new EnumMap<>(OrderTransactionOutcome.class);
     private final Timer stockUpdate;
     private final Timer postUpdateToCommit;
+    private final Timer deliveryDelay;
+    private final Timer updateToBeforeCommit;
+    private final Timer commitCallbacks;
+    private final Timer lockRelease;
 
     public SeckillMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -39,6 +43,10 @@ public class SeckillMetrics {
         }
         stockUpdate = orderTimer("mall.seckill.stock.update").register(registry);
         postUpdateToCommit = orderTimer("mall.seckill.stock.post_update_to_commit").register(registry);
+        updateToBeforeCommit = orderTimer("mall.seckill.stock.update_to_before_commit").register(registry);
+        commitCallbacks = orderTimer("mall.seckill.stock.commit_callbacks").register(registry);
+        lockRelease = orderTimer("mall.seckill.lock.release").register(registry);
+        deliveryDelay = orderTimer("mall.seckill.message.delivery.delay").register(registry);
     }
 
     public void recordEntry(String outcome) {
@@ -62,6 +70,22 @@ public class SeckillMetrics {
 
     public void recordPostUpdateToCommit(long elapsedNanos) {
         postUpdateToCommit.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void recordUpdateToBeforeCommit(long elapsedNanos) {
+        updateToBeforeCommit.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void recordCommitCallbacks(long elapsedNanos) {
+        commitCallbacks.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void recordLockRelease(long elapsedNanos) {
+        lockRelease.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void recordDeliveryDelay(long elapsedMillis) {
+        deliveryDelay.record(elapsedMillis, TimeUnit.MILLISECONDS);
     }
 
     private static Timer.Builder orderTimer(String name) {

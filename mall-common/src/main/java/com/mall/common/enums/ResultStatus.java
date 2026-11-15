@@ -33,6 +33,7 @@ public enum ResultStatus {
     SECKILL_END(60000, "商品已经秒杀完毕"),
     SECKILL_REPEAT(60001, "不能重复秒杀"),
     SECKILL_FAIL(60002, "秒杀失败"),
+    SECKILL_RATE_LIMITED(60003, "请求过于频繁"),
 
     // ==================== 优惠券模块 70000 ====================
     COUPON_NOT_EXIST(70000, "优惠券不存在"),

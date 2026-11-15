@@ -4,6 +4,7 @@ import com.mall.infra.redis.SeckillKey;
 import com.mall.module.seckill.mq.SeckillMessage;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -30,6 +31,9 @@ public class SeckillRedisStateService {
 
     private final StringRedisTemplate redisTemplate;
 
+    @Value("${mall.seckill.execute-rate-limit-per-second:0}")
+    private long executeRateLimitPerSecond;
+
     /**
      * Reserve stock and create a pending message in one Lua transaction.
      * Return codes are documented in seckill_stock.lua.
@@ -47,7 +51,8 @@ public class SeckillRedisStateService {
                 SeckillKey.userLimitKey(itemId, userId),
                 SeckillKey.stockKey(itemId),
                 SeckillKey.pendingKey(itemId, messageId),
-                SeckillKey.pendingIndexKey(itemId)
+                SeckillKey.pendingIndexKey(itemId),
+                SeckillKey.executeRateKey(itemId)
         );
         return redisTemplate.execute(
                 RESERVE_SCRIPT,
@@ -58,7 +63,8 @@ public class SeckillRedisStateService {
                 String.valueOf(limitPerUser),
                 messageId,
                 String.valueOf(System.currentTimeMillis()),
-                String.valueOf(resultTtlSeconds)
+                String.valueOf(resultTtlSeconds),
+                String.valueOf(executeRateLimitPerSecond)
         );
     }
 

@@ -30,6 +30,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -131,6 +132,16 @@ class SeckillServiceImplTest {
     }
 
     @Test
+    void preheatStock_shouldUseRemainingBucketStock() {
+        when(itemMapper.selectById(ITEM_ID)).thenReturn(seckillItem);
+        when(itemMapper.bucketStockTotal(ITEM_ID)).thenReturn(Optional.of(3));
+
+        seckillService.preheatStock(ITEM_ID);
+
+        verify(redisService).setValue(SeckillKey.stockKey(ITEM_ID), 3);
+    }
+
+    @Test
     void getPath_shouldCachePathAndAddressSnapshot() {
         when(itemMapper.selectById(ITEM_ID)).thenReturn(seckillItem);
         when(activityMapper.selectById(ACTIVITY_ID)).thenReturn(activity);
@@ -210,6 +221,20 @@ class SeckillServiceImplTest {
         );
 
         assertEquals(ResultStatus.SECKILL_REPEAT, exception.getStatus());
+        verify(messagePublisher, never()).publishAsync(any());
+    }
+
+    @Test
+    void executeSeckill_shouldRejectRateLimitedRequestWithoutPublishing() {
+        stubSnapshot();
+        when(redisStateService.reserve(
+                eq(ITEM_ID), eq(USER_ID), eq(PATH), eq(1), eq(1), anyString(), eq(3600L)
+        )).thenReturn(-5L);
+
+        BusinessException exception = assertThrows(BusinessException.class,
+                () -> seckillService.executeSeckill(ITEM_ID, PATH));
+
+        assertEquals(ResultStatus.SECKILL_RATE_LIMITED, exception.getStatus());
         verify(messagePublisher, never()).publishAsync(any());
     }
 

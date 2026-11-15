@@ -82,6 +82,8 @@ mall:
     jwt-secret: ${MERCHANT_JWT_SECRET}
     access-expire-ms: 7200000
   seckill:
+    # 每个商品每秒允许预占的请求数；0 关闭限流。
+    execute-rate-limit-per-second: 0
     path-ttl-seconds: 60
     result-ttl-seconds: 3600
     publisher-confirm-timeout-ms: 1000

@@ -4,6 +4,14 @@ import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
 import com.mall.module.merchant.entity.dto.MerchantProductDTO;
+import com.mall.module.merchant.entity.dto.MerchantProductPageDTO;
+import com.mall.module.merchant.entity.vo.MerchantProductVO;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import jakarta.validation.Validation;
 import com.mall.module.product.entity.po.Product;
 import com.mall.module.product.mapper.ProductMapper;
 import com.mall.module.product.mapper.ProductSkuMapper;
@@ -22,6 +30,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -71,6 +80,54 @@ class MerchantProductServiceImplTest {
         dto.setCategoryId(1L);
         dto.setSkus(List.of(sku));
         return dto;
+    }
+
+    @Test
+    void list_shouldScopeQueryToCurrentMerchantAndPreservePagination() {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), Product.class);
+        MerchantProductPageDTO dto = new MerchantProductPageDTO();
+        dto.setPageNum(2);
+        dto.setPageSize(5);
+        dto.setStatus("draft");
+        when(productMapper.selectPage(any(Page.class), any(LambdaQueryWrapper.class))).thenAnswer(invocation -> {
+            Page<Product> page = invocation.getArgument(0);
+            page.setTotal(6);
+            page.setRecords(List.of(new Product().setId(PRODUCT_ID).setMerchantId(MERCHANT_A).setStatus("DRAFT")));
+            return page;
+        });
+
+        Page<MerchantProductVO> result = service.listProducts(dto);
+
+        ArgumentCaptor<LambdaQueryWrapper<Product>> captor = ArgumentCaptor.forClass(LambdaQueryWrapper.class);
+        verify(productMapper).selectPage(any(Page.class), captor.capture());
+        String sql = captor.getValue().getSqlSegment();
+        assertTrue(sql.contains("merchant_id"));
+        assertTrue(sql.contains("status"));
+        assertTrue(captor.getValue().getParamNameValuePairs().containsValue(MERCHANT_A));
+        assertTrue(captor.getValue().getParamNameValuePairs().containsValue("DRAFT"));
+        assertEquals(2, result.getCurrent());
+        assertEquals(5, result.getSize());
+        assertEquals(6, result.getTotal());
+        assertEquals(PRODUCT_ID, result.getRecords().get(0).getId());
+    }
+
+    @Test
+    void list_shouldRejectMissingMerchantContext() {
+        MerchantContext.clear();
+        BusinessException exception = assertThrows(BusinessException.class,
+                () -> service.listProducts(new MerchantProductPageDTO()));
+        assertEquals(ResultStatus.MERCHANT_PRODUCT_FORBIDDEN, exception.getStatus());
+        verify(productMapper, never()).selectPage(any(Page.class), any(LambdaQueryWrapper.class));
+    }
+
+    @Test
+    void listParameters_shouldRejectNullPagination() {
+        MerchantProductPageDTO dto = new MerchantProductPageDTO();
+        dto.setPageNum(null);
+        dto.setPageSize(null);
+        try (var factory = Validation.buildDefaultValidatorFactory()) {
+            assertEquals(2, factory.getValidator().validate(dto).size());
+        }
     }
 
     @Test

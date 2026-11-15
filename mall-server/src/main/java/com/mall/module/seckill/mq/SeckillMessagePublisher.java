@@ -37,6 +37,7 @@ public class SeckillMessagePublisher {
     public CompletableFuture<PublishResult> publishAsync(SeckillMessage message) {
         CorrelationData correlationData = new CorrelationData(message.getMessageId());
         long started = System.nanoTime();
+        message.setPublishedAtMillis(System.currentTimeMillis());
         try {
             rabbitTemplate.convertAndSend(
                     MQConfig.SECKILL_EXCHANGE,

@@ -28,6 +28,8 @@ import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -66,6 +68,9 @@ public class SeckillConsumer {
     @Autowired
     private PlatformTransactionManager transactionManager;
 
+    @Autowired
+    private SeckillOrderLock orderLock;
+
     @Autowired(required = false)
     private SeckillMetrics metrics;
 
@@ -75,6 +80,7 @@ public class SeckillConsumer {
     @RabbitListener(
             queues = MQConfig.SECKILL_QUEUE,
             ackMode = "MANUAL",
+            autoStartup = "${mall.seckill.consumer.enabled:true}",
             concurrency = "${mall.seckill.consumer.concurrency:8}"
     )
     public void consume(
@@ -85,20 +91,19 @@ public class SeckillConsumer {
         long started = System.nanoTime();
         try {
             validateMessage(message);
-
-            Long claimResult = redisStateService.claim(message);
-            if (claimResult == null) {
-                throw new IllegalStateException("Unable to claim seckill reservation");
+            if (message.getPublishedAtMillis() != null) {
+                recordMetric(() -> metrics.recordDeliveryDelay(
+                        Math.max(0, System.currentTimeMillis() - message.getPublishedAtMillis())));
             }
-            if (claimResult != 1L) {
+
+            OrderProcessResult result = processOrder(message);
+            if (result == null) {
                 // The API timeout/rollback may have won the race, or another
                 // delivery may already be processing this message.
                 channel.basicAck(deliveryTag, false);
                 recordConsumer(true, started);
                 return;
             }
-
-            OrderProcessResult result = processOrder(message);
 
             // The transaction is committed at this point.  Keep the message
             // acknowledged if Redis is down; the pending scanner will repair
@@ -116,6 +121,12 @@ public class SeckillConsumer {
 
             channel.basicAck(deliveryTag, false);
             recordConsumer(true, started);
+        } catch (SeckillOrderLock.BusyException exception) {
+            try {
+                channel.basicNack(deliveryTag, false, true);
+            } catch (IOException nackException) {
+                log.error("Unable to requeue locked seckill message", nackException);
+            }
         } catch (Exception exception) {
             recordConsumer(false, started);
             log.error("Seckill order message failed, messageId={}",
@@ -127,6 +138,7 @@ public class SeckillConsumer {
     @RabbitListener(
             queues = MQConfig.SECKILL_DLQ_QUEUE,
             ackMode = "MANUAL",
+            autoStartup = "${mall.seckill.consumer.enabled:true}",
             concurrency = "${mall.seckill.compensation.concurrency:1}"
     )
     public void consumeDeadLetter(
@@ -141,7 +153,14 @@ public class SeckillConsumer {
                 return;
             }
 
-            Long rollbackResult = redisStateService.rollback(message, true, resultTtlSeconds);
+            Long rollbackResult = new TransactionTemplate(transactionManager).execute(status -> {
+                orderLock.acquire(message.getSeckillItemId(), message.getUserId());
+                SeckillOrder existing = seckillOrderMapper.selectOne(new LambdaQueryWrapper<SeckillOrder>()
+                        .eq(SeckillOrder::getUserId, message.getUserId())
+                        .eq(SeckillOrder::getSeckillItemId, message.getSeckillItemId()));
+                return existing == null ? redisStateService.rollback(message, true, resultTtlSeconds)
+                        : redisStateService.finalizeSuccess(message, resultTtlSeconds);
+            });
             if (rollbackResult == null || rollbackResult == -1L) {
                 throw new IllegalStateException("Unable to roll back seckill reservation");
             }
@@ -163,23 +182,55 @@ public class SeckillConsumer {
         long started = System.nanoTime();
         OrderProcessResult result;
         try {
-            result = new TransactionTemplate(transactionManager)
-                    .execute(status -> createOrderInTransaction(message, timing));
-            if (result == null) {
-                throw new IllegalStateException("Seckill order transaction returned no result");
+            TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+            try {
+                result = transaction.execute(status -> {
+                    orderLock.acquire(message.getSeckillItemId(), message.getUserId());
+                    Long claimed = redisStateService.claim(message);
+                    if (claimed == null) throw new IllegalStateException("Unable to claim seckill reservation");
+                    if (claimed != 1L) return null;
+                    timing.orderStarted = true;
+                    return createOrderInTransaction(message, timing, false);
+                });
+            } catch (PreferredBucketInsufficient exception) {
+                // The first transaction may retain the preferred row lock even after
+                // a zero-row UPDATE. Start with no locks before taking all four in order.
+                result = transaction.execute(status -> {
+                    orderLock.acquire(message.getSeckillItemId(), message.getUserId());
+                    var pending = redisStateService.getPending(message.getSeckillItemId(), message.getMessageId());
+                    if (pending == null) return null;
+                    if (!"PROCESSING".equals(pending.state())
+                            || !message.getUserId().equals(pending.userId())
+                            || !message.getQuantity().equals(pending.quantity())
+                            || !message.getMessageId().equals(pending.messageId())) {
+                        throw new IllegalStateException("Seckill reservation changed before stock bucket fallback");
+                    }
+                    return createOrderInTransaction(message, timing, true);
+                });
             }
+        } catch (SeckillOrderLock.BusyException exception) {
+            if (timing.orderStarted) {
+                // The message is already claimed. Let the DLQ adjudicate it
+                // under the same lock instead of requeuing it as a fresh claim.
+                throw new IllegalStateException("Unable to resume claimed seckill reservation", exception);
+            }
+            throw exception;
         } catch (RuntimeException exception) {
             long completed = System.nanoTime();
-            recordOrderTransaction(OrderTransactionOutcome.FAILED, timing, started, completed);
+            if (timing.orderStarted) {
+                recordOrderTransaction(OrderTransactionOutcome.FAILED, timing, started, completed);
+            }
             throw exception;
         }
         long completed = System.nanoTime();
+        if (result == null) return null;
         recordOrderTransaction(result.created() ? OrderTransactionOutcome.CREATED : OrderTransactionOutcome.REUSED,
                 timing, started, completed);
         return result;
     }
 
-    private OrderProcessResult createOrderInTransaction(SeckillMessage message, OrderTransactionTiming timing) {
+    private OrderProcessResult createOrderInTransaction(SeckillMessage message, OrderTransactionTiming timing,
+                                                        boolean useAllBuckets) {
         Long userId = message.getUserId();
         Long itemId = message.getSeckillItemId();
         Integer quantity = message.getQuantity();
@@ -260,6 +311,7 @@ public class SeckillConsumer {
                 .setOrderId(orderId);
         OrderProcessResult result = new OrderProcessResult(orderId, true);
 
+        boolean bucketed = useAllBuckets || seckillItemMapper.bucketStockTotal(itemId).isPresent();
         orderMapper.insert(order);
         orderItemMapper.insert(orderItem);
         seckillOrderMapper.insert(seckillOrder);
@@ -269,7 +321,17 @@ public class SeckillConsumer {
         timing.stockUpdateCalled = true;
         long updateStarted = System.nanoTime();
         try {
-            updated = seckillItemMapper.decrementStock(itemId, quantity);
+            if (useAllBuckets) {
+                updated = decrementAcrossBuckets(itemId, quantity);
+            } else if (bucketed) {
+                int preferred = Math.floorMod(Long.hashCode(userId), 4);
+                updated = seckillItemMapper.decrementBucket(itemId, preferred, quantity);
+                if (updated == 0) {
+                    throw new PreferredBucketInsufficient();
+                }
+            } else {
+                updated = seckillItemMapper.decrementStock(itemId, quantity);
+            }
         } finally {
             timing.stockUpdateElapsedNanos = System.nanoTime() - updateStarted;
         }
@@ -278,7 +340,44 @@ public class SeckillConsumer {
             throw new IllegalStateException("Database seckill stock is insufficient");
         }
 
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                private long beforeCommit;
+
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    beforeCommit = System.nanoTime();
+                }
+
+                @Override
+                public void afterCommit() {
+                    long afterCommit = System.nanoTime();
+                    // Includes Spring synchronization callbacks, not only JDBC commit.
+                    recordMetric(() -> metrics.recordUpdateToBeforeCommit(beforeCommit - timing.stockUpdateReturnedAtNanos));
+                    recordMetric(() -> metrics.recordCommitCallbacks(afterCommit - beforeCommit));
+                }
+            });
+        }
         return result;
+    }
+
+    private int decrementAcrossBuckets(Long itemId, int quantity) {
+        var stocks = seckillItemMapper.lockBucketStocks(itemId);
+        if (stocks.size() != 4 || stocks.stream().mapToLong(Integer::longValue).sum() < quantity) {
+            return 0;
+        }
+        int remaining = quantity;
+        for (int bucket = 0; remaining > 0; bucket++) {
+            int amount = Math.min(remaining, stocks.get(bucket));
+            if (amount > 0 && seckillItemMapper.decrementBucket(itemId, bucket, amount) != 1) {
+                throw new IllegalStateException("Unable to decrement locked seckill stock bucket");
+            }
+            remaining -= amount;
+        }
+        return 1;
+    }
+
+    private static class PreferredBucketInsufficient extends RuntimeException {
     }
 
     private void validateMessage(SeckillMessage message) {
@@ -335,6 +434,7 @@ public class SeckillConsumer {
     }
 
     private static class OrderTransactionTiming {
+        private boolean orderStarted;
         private boolean stockUpdateCalled;
         private long stockUpdateElapsedNanos;
         private long stockUpdateReturnedAtNanos;

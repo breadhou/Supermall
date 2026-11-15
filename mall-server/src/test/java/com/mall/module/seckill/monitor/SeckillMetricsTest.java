@@ -36,12 +36,30 @@ class SeckillMetricsTest {
     }
 
     @Test
+    void shouldRecordCommitPhasesAndLockRelease() {
+        SeckillMetrics metrics = new SeckillMetrics(registry);
+        metrics.recordUpdateToBeforeCommit(5_000_000L);
+        metrics.recordCommitCallbacks(5_000_000L);
+        metrics.recordLockRelease(5_000_000L);
+        assertTimerSample(registry.get("mall.seckill.stock.update_to_before_commit").timer());
+        assertTimerSample(registry.get("mall.seckill.stock.commit_callbacks").timer());
+        assertTimerSample(registry.get("mall.seckill.lock.release").timer());
+    }
+
+    @Test
     void shouldCountCommittedOrders() {
         SeckillMetrics metrics = new SeckillMetrics(registry);
 
         metrics.recordOrderCommitted();
 
         assertEquals(1.0, registry.get("mall.seckill.orders.committed").counter().count());
+    }
+
+    @Test
+    void shouldRecordMessageDeliveryDelayInMilliseconds() {
+        SeckillMetrics metrics = new SeckillMetrics(registry);
+        metrics.recordDeliveryDelay(5L);
+        assertTimerSample(registry.get("mall.seckill.message.delivery.delay").timer());
     }
 
     @ParameterizedTest

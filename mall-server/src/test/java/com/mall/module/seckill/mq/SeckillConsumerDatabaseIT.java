@@ -2,6 +2,7 @@ package com.mall.module.seckill.mq;
 
 import com.mall.module.seckill.mq.SeckillConsumerDatabaseTestConfig.ProbeControl;
 import com.mall.module.seckill.redis.SeckillRedisStateService;
+import com.mall.infra.redis.SeckillKey;
 import com.rabbitmq.client.Channel;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import javax.sql.DataSource;
 import java.util.concurrent.CountDownLatch;
@@ -18,6 +23,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.Set;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -30,6 +37,7 @@ class SeckillConsumerDatabaseIT {
     @Autowired private SeckillConsumer consumer;
     @Autowired private SeckillRedisStateService redis;
     @Autowired private ProbeControl probe;
+    @Autowired private SeckillCompensationTask compensation;
 
     @BeforeEach
     void prepareBoundary() {
@@ -171,6 +179,150 @@ class SeckillConsumerDatabaseIT {
             assertEquals(2, fixture.orderItems());
             assertEquals(2, fixture.seckillOrders());
             assertEquals(2, fixture.completeOrders(1));
+        }
+    }
+
+    @Test
+    void compensationMustNotRestoreStockWhileClaimedOrderTransactionIsInFlight() throws Exception {
+        try (SeckillDatabaseFixture fixture = fixture(2)) {
+            SeckillMessage message = fixture.message(fixture.firstUser, 1);
+            probe.pausedUser = fixture.firstUser;
+            when(redis.registeredItems()).thenReturn(Set.of(String.valueOf(fixture.itemId)));
+            when(redis.pendingMessageIds(eq(fixture.itemId), anyLong())).thenReturn(Set.of(message.getMessageId()));
+            when(redis.getPending(fixture.itemId, message.getMessageId())).thenReturn(
+                    new SeckillRedisStateService.PendingEntry("PROCESSING", fixture.firstUser, 1,
+                            1L, message.getMessageId(), 1L));
+            Channel channel = mock(Channel.class);
+            ExecutorService worker = Executors.newSingleThreadExecutor();
+            Future<?> running = worker.submit(() -> consumer.consume(message, channel, 1));
+            try {
+                assertTrue(probe.orderInsertPaused.await(5, TimeUnit.SECONDS));
+                compensation.repairPendingMessages();
+                verify(redis, never()).rollback(any(), anyBoolean(), anyLong());
+                assertEquals(2, fixture.stock());
+            } finally {
+                probe.releaseOrderInsert.countDown();
+                finish(worker, running, null);
+            }
+            assertEquals(1, fixture.completeOrders(1));
+            assertEquals(1, fixture.stock());
+            verify(channel).basicAck(1, false);
+        }
+    }
+
+    @Test
+    void compensationFinalizesCommittedOrderAfterRedisFailure() throws Exception {
+        try (SeckillDatabaseFixture fixture = fixture(2)) {
+            SeckillMessage message = fixture.message(fixture.firstUser, 1);
+            when(redis.finalizeSuccess(any(), anyLong())).thenThrow(new IllegalStateException("injected Redis failure"))
+                    .thenReturn(1L);
+            when(redis.registeredItems()).thenReturn(Set.of(String.valueOf(fixture.itemId)));
+            when(redis.pendingMessageIds(eq(fixture.itemId), anyLong())).thenReturn(Set.of(message.getMessageId()));
+            when(redis.getPending(fixture.itemId, message.getMessageId())).thenReturn(
+                    new SeckillRedisStateService.PendingEntry("PROCESSING", fixture.firstUser, 1,
+                            1L, message.getMessageId(), 1L));
+            Channel channel = mock(Channel.class);
+            consumer.consume(message, channel, 1);
+            assertEquals(1, fixture.completeOrders(1));
+            assertEquals(1, fixture.stock());
+            verify(channel).basicAck(1, false);
+
+            compensation.repairPendingMessages();
+
+            verify(redis, times(2)).finalizeSuccess(any(), anyLong());
+            verify(redis, never()).rollback(any(), anyBoolean(), anyLong());
+        }
+    }
+
+    @Test
+    void deadLetterFinalizesAnAlreadyCommittedOrder() throws Exception {
+        try (SeckillDatabaseFixture fixture = fixture(2)) {
+            SeckillMessage message = fixture.message(fixture.firstUser, 1);
+            Channel channel = mock(Channel.class);
+            consumer.consume(message, channel, 1);
+            consumer.consumeDeadLetter(message, channel, 2);
+            verify(redis, times(2)).finalizeSuccess(any(), anyLong());
+            verify(redis, never()).rollback(any(), anyBoolean(), anyLong());
+            verify(channel).basicAck(2, false);
+            assertEquals(1, fixture.completeOrders(1));
+        }
+    }
+
+    @Test
+    void rolledBackTransactionReleasesAdvisoryLock() throws Exception {
+        try (SeckillDatabaseFixture fixture = fixture(2)) {
+            SeckillMessage message = fixture.message(fixture.firstUser, 1);
+            Channel channel = mock(Channel.class);
+            probe.failAfterInsert = 2;
+            consumer.consume(message, channel, 1);
+            probe.failAfterInsert = 0;
+            consumer.consume(message, channel, 2);
+            verify(channel).basicNack(1, false, false);
+            verify(channel).basicAck(2, false);
+            assertEquals(1, fixture.completeOrders(1));
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SECKILL_REDIS_DB_TEST", matches = "true")
+    void realRedisAndMysqlRecoverAfterCommitAndFinalizeFailure() throws Exception {
+        RedisStandaloneConfiguration config = new RedisStandaloneConfiguration("localhost", 6379);
+        config.setDatabase(14);
+        LettuceConnectionFactory factory = new LettuceConnectionFactory(config);
+        factory.afterPropertiesSet();
+        factory.start();
+        StringRedisTemplate template = new StringRedisTemplate(factory);
+        template.afterPropertiesSet();
+        try (SeckillDatabaseFixture fixture = fixture(2)) {
+            SeckillMessage message = fixture.message(fixture.firstUser, 1);
+            String pending = SeckillKey.pendingKey(fixture.itemId, message.getMessageId());
+            String result = SeckillKey.resultKey(fixture.itemId, fixture.firstUser);
+            String stock = SeckillKey.stockKey(fixture.itemId);
+            String limit = SeckillKey.userLimitKey(fixture.itemId, fixture.firstUser);
+            String index = SeckillKey.pendingIndexKey(fixture.itemId);
+            SeckillRedisStateService real = spy(new SeckillRedisStateService(template));
+            doReturn(Set.of(String.valueOf(fixture.itemId))).when(real).registeredItems();
+            doThrow(new IllegalStateException("injected finalize failure")).doCallRealMethod()
+                    .when(real).finalizeSuccess(any(), anyLong());
+            ReflectionTestUtils.setField(consumer, "redisStateService", real);
+            ReflectionTestUtils.setField(compensation, "redisStateService", real);
+            ExecutorService worker = Executors.newSingleThreadExecutor();
+            Future<?> running = null;
+            try {
+                template.opsForValue().set(stock, "1");
+                template.opsForValue().set(limit, "1");
+                template.opsForValue().set(result, "0");
+                template.opsForValue().set(pending, "PENDING|" + fixture.firstUser + "|1|1|" + message.getMessageId());
+                template.opsForZSet().add(index, message.getMessageId(), 1);
+                probe.pausedUser = fixture.firstUser;
+                Channel channel = mock(Channel.class);
+                running = worker.submit(() -> consumer.consume(message, channel, 1));
+                assertTrue(probe.orderInsertPaused.await(5, TimeUnit.SECONDS));
+                String claimed = template.opsForValue().get(pending);
+                assertNotNull(claimed);
+                assertTrue(claimed.startsWith("PROCESSING|"));
+                template.opsForValue().set(pending, claimed.substring(0, claimed.lastIndexOf('|') + 1) + "1");
+                compensation.repairPendingMessages();
+                assertEquals("0", template.opsForValue().get(result));
+                assertEquals("1", template.opsForValue().get(stock));
+                probe.releaseOrderInsert.countDown();
+                running.get(10, TimeUnit.SECONDS);
+                assertEquals(1, fixture.completeOrders(1));
+                assertEquals("0", template.opsForValue().get(result));
+                compensation.repairPendingMessages();
+                assertEquals("1", template.opsForValue().get(result));
+                assertEquals("1", template.opsForValue().get(stock));
+                assertNull(template.opsForValue().get(pending));
+                verify(channel).basicAck(1, false);
+            } finally {
+                probe.releaseOrderInsert.countDown();
+                if (running != null) finish(worker, running, null); else worker.shutdownNow();
+                ReflectionTestUtils.setField(consumer, "redisStateService", redis);
+                ReflectionTestUtils.setField(compensation, "redisStateService", redis);
+                template.delete(List.of(pending, result, stock, limit, index));
+            }
+        } finally {
+            factory.destroy();
         }
     }
 

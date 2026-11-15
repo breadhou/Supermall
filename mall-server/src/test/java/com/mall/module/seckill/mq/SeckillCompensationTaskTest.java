@@ -5,11 +5,14 @@ import com.mall.module.seckill.mapper.SeckillOrderMapper;
 import com.mall.module.seckill.monitor.SeckillMetrics;
 import com.mall.module.seckill.redis.SeckillRedisStateService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
 
 import java.util.Set;
 
@@ -20,6 +23,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.lenient;
 
 /**
  * Unit tests for the pending-reservation scanner.
@@ -44,9 +49,18 @@ class SeckillCompensationTaskTest {
     private SeckillOrderMapper seckillOrderMapper;
     @Mock
     private SeckillMetrics metrics;
+    @Mock
+    private SeckillOrderLock orderLock;
+    @Mock
+    private PlatformTransactionManager transactionManager;
 
     @InjectMocks
     private SeckillCompensationTask task;
+
+    @BeforeEach
+    void transactions() {
+        lenient().when(transactionManager.getTransaction(any())).thenReturn(mock(TransactionStatus.class));
+    }
 
     private void givenPendingEntry(String state, Long processingAt) {
         when(redisStateService.registeredItems()).thenReturn(Set.of(String.valueOf(ITEM_ID)));

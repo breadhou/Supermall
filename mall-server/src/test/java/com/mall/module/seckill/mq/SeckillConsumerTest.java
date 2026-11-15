@@ -45,6 +45,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.times;
 
 /**
  * Unit tests for the asynchronous seckill order consumer.
@@ -86,6 +87,8 @@ class SeckillConsumerTest {
     @Mock
     private PlatformTransactionManager transactionManager;
     @Mock
+    private SeckillOrderLock orderLock;
+    @Mock
     private SeckillMetrics metrics;
     @Mock
     private Channel channel;
@@ -105,6 +108,16 @@ class SeckillConsumerTest {
         verify(channel).basicNack(DELIVERY_TAG, false, false);
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verifyNoInteractions(redisStateService);
+    }
+
+    @Test
+    void consume_shouldRequeueWhenAnotherProcessOwnsTheOrderLock() throws Exception {
+        doThrow(new SeckillOrderLock.BusyException()).when(orderLock).acquire(anyLong(), anyLong());
+        consumer.consume(message(), channel, DELIVERY_TAG);
+        verify(channel).basicNack(DELIVERY_TAG, false, true);
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
+        verifyNoInteractions(redisStateService);
+        verify(metrics, never()).recordOrderTransaction(any(), anyLong());
     }
 
     @Test
@@ -271,7 +284,7 @@ class SeckillConsumerTest {
         verify(metrics, never()).recordOrderTransaction(eq(SeckillMetrics.OrderTransactionOutcome.FAILED), anyLong());
         verify(metrics, never()).recordStockUpdate(anyLong());
         verify(metrics, never()).recordPostUpdateToCommit(anyLong());
-        verify(transactionManager).commit(any());
+        verify(transactionManager, times(3)).commit(any());
         verify(channel).basicAck(DELIVERY_TAG, false);
         verify(channel).basicAck(DELIVERY_TAG + 1, false);
         verify(channel).basicAck(DELIVERY_TAG + 2, false);

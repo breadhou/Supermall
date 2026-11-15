@@ -11,6 +11,7 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.core.MessagePostProcessor;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -30,6 +31,7 @@ class SeckillMessagePublisherTest {
     void publishAsync_shouldCompleteOnlyAfterBrokerAck() {
         SeckillMessage message = message();
         doAnswer(invocation -> {
+            assertNotNull(message.getPublishedAtMillis());
             CorrelationData correlationData = invocation.getArgument(4);
             correlationData.getFuture().complete(new CorrelationData.Confirm(true, null));
             return null;

@@ -10,6 +10,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Set;
 
@@ -27,6 +29,12 @@ public class SeckillCompensationTask {
 
     @Autowired
     private SeckillOrderMapper seckillOrderMapper;
+
+    @Autowired
+    private SeckillOrderLock orderLock;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
     private SeckillMetrics metrics;
@@ -72,6 +80,20 @@ public class SeckillCompensationTask {
         if (pending == null) {
             return;
         }
+
+        try {
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                orderLock.acquire(itemId, pending.userId());
+                repairLocked(itemId, messageId, now);
+            });
+        } catch (SeckillOrderLock.BusyException busy) {
+            // A consumer or another scanner owns this reservation. Retry later.
+        }
+    }
+
+    private void repairLocked(Long itemId, String messageId, long now) {
+        SeckillRedisStateService.PendingEntry pending = redisStateService.getPending(itemId, messageId);
+        if (pending == null) return;
 
         SeckillMessage message = new SeckillMessage()
                 .setUserId(pending.userId())

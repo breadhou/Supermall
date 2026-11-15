@@ -38,6 +38,10 @@ public final class SeckillKey extends BasePrefix {
         return itemPrefix(itemId) + "stock";
     }
 
+    public static String executeRateKey(Long itemId) {
+        return itemPrefix(itemId) + "execute:rate";
+    }
+
     public static String pathKey(Long itemId, Long userId) {
         return itemPrefix(itemId) + "path:" + userId;
     }

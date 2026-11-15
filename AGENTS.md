@@ -133,7 +133,7 @@ supermall/
         │   └── module/user/   # 用户模块（controller → service → mapper → entity）
         └── resources/
             ├── application.yml
-            └── db/init.sql     # 全量建表脚本（19 张表）
+            └── db/init.sql     # 全量建表脚本（20 张表）
 ```
 
 依赖关系：`mall-server → mall-security → mall-common`，`mall-server → mall-infra → mall-common`。`mall-security` 和 `mall-infra` 互相独立。
@@ -206,7 +206,7 @@ supermall/
 
 ## 实现阶段规划
 
-基于 `db/init.sql` 的 19 张表，按业务域拆分为 9 个阶段：
+基于 `db/init.sql` 的表，按业务域拆分为 9 个阶段：
 
 | 阶段 | 业务域 | 涉及表 | 状态 |
 |------|--------|--------|------|
@@ -215,21 +215,21 @@ supermall/
 | 阶段三 | 商品模块 | category、product、product_sku、review | 已完成 |
 | 阶段四 | 购物车 | cart_item | 已完成 |
 | 阶段五 | 订单模块 | order、order_item、refund | 已完成 |
-| 阶段六 | 秒杀模块 | seckill_activity、seckill_item、seckill_order | 核心实现和集成测试已完成，持续压测待验证 |
+| 阶段六 | 秒杀模块 | seckill_activity、seckill_item、seckill_stock_bucket、seckill_order | 核心功能与本机持续压测已验证 |
 | 阶段七 | 优惠券 | coupon、user_coupon | 已完成，真实集成验证 2026-09-18 通过 |
 | 阶段八 | 支付物流 | payment_record、logistics | 已完成，真实集成验证 2026-09-18 通过（发货/送达无 HTTP 出口，待阶段九） |
 | 阶段九 | 商家后台 | merchant、admin_user | 已完成（9.1 商家端 + 9.2 管理后台，均通过真实环境验证） |
 
-## 测试报告基线（2026-09-30）
+## 测试报告基线（2026-11-15）
 
-阶段 3 主线合并后，在 `878ac93` 使用 JDK 22 重新运行完整 `mvn test`，退出 0、`BUILD SUCCESS`。本次新生成的 Surefire 报告汇总为 **243 个测试，38 个测试类，0 失败 / 0 错误 / 0 跳过**。
+在 `07b4795` 基础上加入商家商品列表、秒杀补偿并发修复、库存分桶和入口限流后，使用 JDK 22 运行完整 Maven 测试，退出 0、`BUILD SUCCESS`。本次 Surefire 报告合计 **269 个测试，40 个测试类，0 失败 / 0 错误 / 0 跳过**。另运行显式的秒杀 MySQL/Redis 集成测试。
 
 | 模块 | 测试数 | 测试类 |
 |------|--------|--------|
 | mall-common | 10 | 1 |
 | mall-security | 16 | 3 |
 | mall-infra | 6 | 2 |
-| mall-server | 211 | 32 |
+| mall-server | 237 | 34 |
 
 执行方式（本机 `mvn` 不在 PATH）：
 
@@ -263,7 +263,7 @@ supermall/
 
 ## 数据库
 
-执行 `mall-server/src/main/resources/db/init.sql` 初始化全部 **19 张表**。`application.yml` 含本地 datasource、Redis 与 RabbitMQ 连接属性；不要在项目文档写入凭据。运行时用 Spring 环境变量覆盖本地值，例如 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`、`SPRING_DATA_REDIS_HOST`、`SPRING_DATA_REDIS_PORT`、`SPRING_RABBITMQ_HOST`、`SPRING_RABBITMQ_PORT`、`SPRING_RABBITMQ_USERNAME`、`SPRING_RABBITMQ_PASSWORD`。这不替代本项目必须设置的 `MERCHANT_JWT_SECRET`、`MALL_WORKER_ID`、`MALL_DATACENTER_ID`。
+执行 `mall-server/src/main/resources/db/init.sql` 初始化全部 **20 张表**。老库部署前执行 [库存桶迁移](mall-server/src/main/resources/db/migration/2026-11-15-seckill-stock-bucket.sql)。`application.yml` 含本地 datasource、Redis 与 RabbitMQ 连接属性；不要在项目文档写入凭据。运行时用 Spring 环境变量覆盖本地值，例如 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`、`SPRING_DATA_REDIS_HOST`、`SPRING_DATA_REDIS_PORT`、`SPRING_RABBITMQ_HOST`、`SPRING_RABBITMQ_PORT`、`SPRING_RABBITMQ_USERNAME`、`SPRING_RABBITMQ_PASSWORD`。这不替代本项目必须设置的 `MERCHANT_JWT_SECRET`、`MALL_WORKER_ID`、`MALL_DATACENTER_ID`。
 
 > 若数据库早于 `init.sql` 的索引变更建立，`user_coupon`、`payment_record`、`logistics`、`refund` 上的唯一索引会缺失。`CouponServiceImpl.receiveCoupon` 中依赖 `DataIntegrityViolationException` 的并发幂等分支会失效；`refund` 的 `uk_refund_order` 缺失则**退款幂等静默失效**——Agent 的一次重试就是一笔重复退款，而所有测试都 mock 了 `RefundMapper`，CI 永远发现不了。核对：
 > `SELECT table_name, index_name, non_unique FROM information_schema.statistics WHERE table_schema='mall' AND table_name IN ('user_coupon','payment_record','logistics','refund');`
@@ -288,31 +288,28 @@ MyBatis-Plus 配置了逻辑删除字段 `deleted`（`0`=未删除，`1`=已删�
 
 ## 待办（2026-09-18 记录）
 
-### 1. 本店商品列表（`GET /api/merchant/products`）
+### 1. 本店商品列表（已完成）
 
-阶段九 9.1 按 `docs/implementation-plan.md` 未做。商家目前只能靠上架时返回的 ID 记住自己的商品，**无法找回在售商品的全貌**。成本很低，建议下一轮补齐。
+`GET /api/merchant/products` 按登录商家返回分页商品及 SKU，支持按 `status` 筛选。
 
-### 2. 把本地启动流程做成项目 skill
+### 2. 本地启动流程（已完成）
 
-**为什么值得做**：supermall 的启动已经复杂到需要固化了。
-
-- **三个必需环境变量**（`MERCHANT_JWT_SECRET`、`MALL_WORKER_ID`、`MALL_DATACENTER_ID`），缺任何一个都启动失败
-- **两套服务机制**：MySQL 是 Windows 服务，Redis/RabbitMQ 是 WSL 容器
-- **WSL 会在最后一条 `wsl.exe` 命令结束约 60 秒后关掉整个 VM**，测试期间必须保持一个 WSL 会话存活
-- 中文字段必须走 UTF-8 文件，直接 `curl -d` 会被 Git Bash 按 GBK 发出
-
-**现状**：`.claude/skills/` 不存在，每个新会话都要重读本节与「本地测试环境启动」再手工拼命令。
-
-**做法**：运行 `/run-skill-generator`。这正是 `run` skill 推荐的场景——「had to set env vars, patch config… recommend `/run-skill-generator` so that work gets captured as a project skill」。
-
-**紧迫性**：`D:\sourcecode\after-sales-agent` 的三份实现计划**都要求 supermall 处于运行状态**，启动摩擦会在每次执行计划时重复发生。
+本地开发、秒杀压测和售后 Agent 联调使用 [local-supermall](.agents/skills/local-supermall/SKILL.md) 项目技能。启动脚本检查必需环境变量与 MySQL 服务，启动 WSL 内的 Redis 和 RabbitMQ，保持 WSL 会话并运行应用。
 
 ### 3. 阶段六遗留（自「当前进度」摘入，2026-09-22）
 
-- 订单落库成功但 Redis 结果更新失败的故障注入验证；对应的定时补偿任务已实现。发布失败分支已于 2026-09-18 通过停 RabbitMQ 完成真实验证（记录见 `docs/progress-and-loadtest-log.md`），**「订单已落库但 finalize 失败」这一支仍待验证**。
-- 持续流量压测：已完成 16.76 req/s 恒定到达基线，**高流量和多实例持续压测仍待验证**。
-- 多 API 实例、Redis/RabbitMQ 集群和独立订单消费者的生产式压测。
-- 2026-08-11 那轮压测结束后测试进程已停止——**当前不能假定 Redis、RabbitMQ AMQP 或应用仍在运行**，开工前按「本地测试环境启动」重新拉起。
+- 已用真实 MySQL 和 Redis 注入「订单已落库但 finalize 失败」，确认定时补偿恢复成功状态并保留已扣库存。发布失败分支的历史验证见 `docs/progress-and-loadtest-log.md`。
+- 本机单实例已验证 20/40 req/s，两台 API 与独立消费者已验证 40/80 req/s。真实中间件集群和独立负载机上的生产式压测仍待验证。
+- 每轮开始前用 [local-supermall](.agents/skills/local-supermall/SKILL.md) 检查本地依赖及应用状态。
+
+### 4. 高并发对照与压测待办（2026-11-14）
+
+依据 [2026-11-14 秒杀压测结果](docs/seckill-benchmark-20261114.md)及[压测口径与对照](docs/seckill-benchmark-methodology.md)：
+
+- [x] **修复补偿与消费者事务的竞争**：核对 93 条历史 finalize 未更新日志，并用真实 MySQL/Redis 验证同一商品和用户的事务锁及提交后故障恢复。单实例两组 40 req/s 五分钟复测均无订单结果或库存差异。详见[修复与复测报告](docs/seckill-benchmark-followup-20261114.md)。
+- [x] **优化异步下单热点库存行**：新商品可显式启用四桶。本机双 API 和独立消费者两次通过单商品 300 req/s 五分钟测试，320 档因持续积压和排空超时未通过。当前容量上限取 300 req/s，见[容量复测](docs/seckill-stock-throughput-20261115.md#当前容量上限)。
+- [x] **验证稳定档和多实例能力**：单实例 20/40 req/s 与两台 API、独立消费者的 40/80 req/s 档通过五分钟验证。160 req/s 在本机拓扑触发积压和取消，最终订单和库存保持一致。真实中间件集群验证继续保留在阶段六待办。
+- [x] **补充入口保护验证**：有效下单、售罄和限流已分别实测。两台 API 共用每商品 80 req/s 的 Redis 阈值，以约 160 req/s 发压时返回 24,111 次 HTTP 429，接收的 24,000 单全部落库。限流默认关闭。
 
 ---
 

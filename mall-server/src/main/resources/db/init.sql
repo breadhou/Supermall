@@ -173,6 +173,15 @@ CREATE TABLE seckill_item (
     KEY idx_activity_id (activity_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀商品';
 
+CREATE TABLE seckill_stock_bucket (
+    item_id   BIGINT NOT NULL,
+    bucket_no TINYINT NOT NULL,
+    stock     INT NOT NULL,
+    PRIMARY KEY (item_id, bucket_no),
+    CHECK (bucket_no BETWEEN 0 AND 3),
+    CHECK (stock >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀商品分桶库存';
+
 CREATE TABLE seckill_order (
     id              BIGINT NOT NULL COMMENT 'PK',
     user_id         BIGINT NOT NULL COMMENT 'FK → user.id',

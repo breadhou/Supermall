@@ -1,6 +1,7 @@
 package com.mall.common.handler;
 
 import com.mall.common.enums.ResultStatus;
+import com.mall.common.exception.BusinessException;
 import com.mall.common.result.Result;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
@@ -20,6 +21,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 class GlobalExceptionHandlerTest {
 
     private final GlobalExceptionHandler handler = new GlobalExceptionHandler();
+
+    @Test
+    void rateLimit_shouldReturnHttp429AndBusinessCode() {
+        ResponseEntity<Result<Void>> response = handler.handleBusinessException(
+                new BusinessException(ResultStatus.SECKILL_RATE_LIMITED));
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, response.getStatusCode());
+        assertNotNull(response.getBody());
+        assertEquals(60003, response.getBody().getCode());
+    }
 
     @Test
     void handleMethodNotSupported_shouldReportMethodNotAllowedInsteadOfUnknownFailure() {

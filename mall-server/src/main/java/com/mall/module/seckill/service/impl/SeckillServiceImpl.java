@@ -80,7 +80,8 @@ public class SeckillServiceImpl implements SeckillService {
         if (item == null) {
             throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
         }
-        if (item.getStock() == null || item.getStock() < 0
+        Integer stock = itemMapper.bucketStockTotal(itemId).orElse(item.getStock());
+        if (stock == null || stock < 0
                 || item.getSkuId() == null || item.getSeckillPrice() == null
                 || item.getLimitPerUser() == null || item.getLimitPerUser() <= 0) {
             throw new BusinessException(ResultStatus.SECKILL_FAIL);
@@ -91,7 +92,7 @@ public class SeckillServiceImpl implements SeckillService {
                 .setSkuId(item.getSkuId())
                 .setSeckillPrice(item.getSeckillPrice())
                 .setLimitPerUser(item.getLimitPerUser());
-        redisService.setValue(SeckillKey.stockKey(itemId), item.getStock());
+        redisService.setValue(SeckillKey.stockKey(itemId), stock);
         redisService.setValue(SeckillKey.itemSnapshotKey(itemId), snapshot);
         redisStateService.registerItem(itemId);
     }
@@ -236,6 +237,10 @@ public class SeckillServiceImpl implements SeckillService {
         if (reserveResult == -4L) {
             recordEntry("repeat");
             throw new BusinessException(ResultStatus.SECKILL_REPEAT);
+        }
+        if (reserveResult == -5L) {
+            recordEntry("rate_limited");
+            throw new BusinessException(ResultStatus.SECKILL_RATE_LIMITED);
         }
         if (reserveResult != 1L) {
             recordEntry("lua_failed");

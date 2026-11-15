@@ -23,9 +23,12 @@ public class GlobalExceptionHandler {
 
     // 3. 专门拦截我们在业务中手动抛出的异常（如密码错误、余额不足）
     @ExceptionHandler(BusinessException.class)
-    public Result<Void> handleBusinessException(BusinessException e) {
+    public ResponseEntity<Result<Void>> handleBusinessException(BusinessException e) {
+        if (e.getStatus() == ResultStatus.SECKILL_RATE_LIMITED) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(Result.fail(e.getStatus()));
+        }
         log.error(e.getStatus().getMessage());
-        return Result.fail(e.getStatus());
+        return ResponseEntity.ok(Result.fail(e.getStatus()));
     }
     // 4. 请求方法不支持：属协议层错误，返回语义化的 405，不当作系统异常
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)

@@ -1,10 +1,10 @@
 -- Atomic seckill reservation.
 -- KEYS[1] path, KEYS[2] result, KEYS[3] user limit,
--- KEYS[4] stock, KEYS[5] pending message, KEYS[6] pending index.
+-- KEYS[4] stock, KEYS[5] pending message, KEYS[6] pending index, KEYS[7] rate gate.
 -- ARGV[1] expected path, [2] user id, [3] quantity, [4] user limit,
--- ARGV[5] message id, [6] creation time, [7] result TTL seconds.
+-- ARGV[5] message id, [6] creation time, [7] result TTL seconds, [8] per-second limit (0 disables).
 -- Return: 1 reserved, 0 stock empty, -1 stock not preheated,
---         -2 invalid arguments, -3 invalid path, -4 repeated request.
+--         -2 invalid arguments, -3 invalid path, -4 repeated request, -5 rate limited.
 
 local expected_path = ARGV[1]
 local user_id = ARGV[2]
@@ -41,6 +41,22 @@ if not current_stock then
 end
 if current_stock < quantity then
     return 0
+end
+
+local rate_limit = tonumber(ARGV[8]) or 0
+if rate_limit > 0 then
+    local now = redis.call('TIME')
+    local second = now[1]
+    local gate = redis.call('HMGET', KEYS[7], 'second', 'count')
+    local count = 0
+    if gate[1] == second then
+        count = tonumber(gate[2]) or 0
+    end
+    if count >= rate_limit then
+        return -5
+    end
+    redis.call('HSET', KEYS[7], 'second', second, 'count', count + 1)
+    redis.call('EXPIRE', KEYS[7], 2)
 end
 
 redis.call('DECRBY', KEYS[4], quantity)

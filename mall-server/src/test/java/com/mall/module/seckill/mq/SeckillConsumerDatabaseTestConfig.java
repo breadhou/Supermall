@@ -33,7 +33,7 @@ import static org.mockito.Mockito.mock;
 
 /** Deliberately contains no Boot application, listener, scheduler, Redis or MQ configuration. */
 @TestConfiguration(proxyBeanMethods = false)
-@Import(SeckillConsumer.class)
+@Import({SeckillConsumer.class, SeckillOrderLock.class, SeckillCompensationTask.class})
 class SeckillConsumerDatabaseTestConfig {
 
     @Bean

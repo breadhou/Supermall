@@ -259,7 +259,7 @@ class _Redis:
 
 
 def prepare_fixture(run_directory: Path, run_id: str, initial_stock: int,
-                    environment: Mapping[str, str]) -> dict:
+                    environment: Mapping[str, str], *, stock_buckets: bool = False) -> dict:
     directory = _directory(run_directory)
     _require(isinstance(run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id))
     _require(type(initial_stock) is int and 1 <= initial_stock <= 2147483647)
@@ -273,6 +273,12 @@ def prepare_fixture(run_directory: Path, run_id: str, initial_stock: int,
     client.readiness()
     m, c, p, s, a, i = (ids[name] for name in ID_NAMES)
     name = "throughput-" + run_id
+    bucket_insert = ""
+    if stock_buckets:
+        bucket_size, remainder = divmod(initial_stock, 4)
+        buckets = ", ".join(f"({i},{bucket},{bucket_size + (bucket < remainder)})" for bucket in range(4))
+        bucket_insert = f"INSERT INTO seckill_stock_bucket (item_id,bucket_no,stock) VALUES {buckets};"
+        result["stockBuckets"] = 4
     # mysql batch mode stops at the first SQL error (no --force). Disconnecting
     # before COMMIT rolls back every insert on the verified InnoDB tables.
     sql = f"""START TRANSACTION;
@@ -286,6 +292,7 @@ INSERT INTO seckill_activity (id,name,start_time,end_time,status)
 VALUES ({a},'{name}',NOW()-INTERVAL 1 MINUTE,NOW()+INTERVAL 12 HOUR,'IN_PROGRESS');
 INSERT INTO seckill_item (id,activity_id,sku_id,seckill_price,stock,limit_per_user)
 VALUES ({i},{a},{s},9.90,{initial_stock},1);
+{bucket_insert}
 COMMIT;
 SELECT 'CREATED';"""
     _require(client.query(sql, 1) == [["CREATED"]], "MYSQL_ERROR")
@@ -376,6 +383,11 @@ def sample_locks(run_directory: Path, environment: Mapping[str, str], stop_file:
     _require(stop.is_relative_to(directory) and stop != directory)
     _require(isinstance(interval_seconds, (int, float)) and math.isfinite(interval_seconds) and interval_seconds > 0)
     item = fixture["itemId"]
+    table = "seckill_item"
+    lock_data = "LOCK_DATA='" + item + "'"
+    if fixture.get("stockBuckets"):
+        table = "seckill_stock_bucket"
+        lock_data = "LOCK_DATA IN (" + ", ".join(f"'{item}, {bucket}'" for bucket in range(4)) + ")"
     client = _Mysql(environment)
     previous = None
     with (directory / "locks.csv").open("w", encoding="utf-8", newline="") as stream:
@@ -384,9 +396,9 @@ def sample_locks(run_directory: Path, environment: Mapping[str, str], stop_file:
         writer.writeheader()
         while not stop.exists():
             locks = client.query("SELECT LOCK_STATUS, COUNT(*) FROM performance_schema.data_locks "
-                                 "WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME='seckill_item' "
-                                 "AND INDEX_NAME='PRIMARY' AND LOCK_TYPE='RECORD' AND LOCK_DATA='" + item
-                                 + "' GROUP BY LOCK_STATUS;", 2)
+                                 "WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME='" + table + "' "
+                                 "AND INDEX_NAME='PRIMARY' AND LOCK_TYPE='RECORD' AND " + lock_data
+                                 + " GROUP BY LOCK_STATUS;", 2)
             counts = {"GRANTED": 0, "WAITING": 0}
             for status, count in locks:
                 _require(status in counts and counts[status] == 0, "MYSQL_DATA")
@@ -445,6 +457,11 @@ def _database_state(client, fixture, attempted_users):
                          "FROM seckill_item WHERE id=" + item + ";", 4)
     _require(len(stock) == 1 and stock[0][:3] == [item, sku, activity], "MYSQL_ASSOCIATION")
     remaining = _integer(stock[0][3])
+    if fixture.get("stockBuckets"):
+        buckets = client.query(
+            "SELECT bucket_no, stock FROM seckill_stock_bucket WHERE item_id=" + item + " ORDER BY bucket_no;", 2)
+        _require([row[0] for row in buckets] == ["0", "1", "2", "3"], "MYSQL_STOCK_BUCKETS")
+        remaining = sum(_integer(row[1]) for row in buckets)
     seckill = client.query("SELECT CAST(id AS CHAR), CAST(user_id AS CHAR), CAST(seckill_item_id AS CHAR), "
                            "CAST(order_id AS CHAR) FROM seckill_order WHERE seckill_item_id=" + item + ";", 4)
     owned = "SELECT order_id FROM seckill_order WHERE seckill_item_id=" + item
@@ -600,6 +617,7 @@ def main(argv=None):
         if command == "prepare":
             subparser.add_argument("--run-id", required=True)
             subparser.add_argument("--initial-stock", type=int, default=1000000)
+            subparser.add_argument("--stock-buckets", action="store_true")
         elif command == "preflight":
             subparser.add_argument("--required-remaining-seconds", type=int, required=True)
         elif command == "locks":
@@ -609,7 +627,8 @@ def main(argv=None):
     try:
         options = parser.parse_args(argv)
         if options.command == "prepare":
-            result = prepare_fixture(options.run_directory, options.run_id, options.initial_stock, os.environ)
+            result = prepare_fixture(options.run_directory, options.run_id, options.initial_stock, os.environ,
+                                     stock_buckets=options.stock_buckets)
         elif options.command == "preflight":
             result = preflight_paths(options.run_directory, options.required_remaining_seconds, os.environ)
         elif options.command == "locks":

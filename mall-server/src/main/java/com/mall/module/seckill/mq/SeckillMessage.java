@@ -12,6 +12,7 @@ public class SeckillMessage {
     private Long seckillItemId;
     private String messageId;
     private Integer quantity;
+    private Long publishedAtMillis;
 
     /** Purchase snapshot populated before publishing; avoids hot consumer lookups. */
     private Long skuId;

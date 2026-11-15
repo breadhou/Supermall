@@ -1,10 +1,59 @@
 # 秒杀 JMeter 压测
 
+> 当前统计和验收口径、公开项目对照及历史结果重读见
+> [秒杀压测口径与对照](../docs/seckill-benchmark-methodology.md)。历史记录保留当时的原判定；
+> 接口总吞吐、排队接收量和最终订单提交量分别报告，不能互相替代。
+> 2026-11-14 实测发现订单结果与库存不一致，详情见[原始报告](../docs/seckill-benchmark-20261114.md)和[修复与复测报告](../docs/seckill-benchmark-followup-20261114.md)。
+
 这组文件针对当前接口链路：
 
 ```text
 登录 → 获取动态路径 → 对齐并发 → Lua 预扣库存 → RabbitMQ 异步下单 → 轮询结果
 ```
+
+## 隔离冒烟和五分钟持续测试
+
+先用 [local-supermall](../.agents/skills/local-supermall/SKILL.md) 启动 `loadtest` profile。将 MySQL、RabbitMQ 和管理员登录凭据通过本地环境变量传入。冒烟另需 `LOADTEST_PASSWORD`，运行 `jmeter/smoke-seckill.ps1 -RunId <唯一名称> -BaseUrl http://localhost:18083`。加 `-InitialStock 3` 可用相同链路验证售罄响应。
+
+持续测试为每档建立独立目录、商品和用户。下面以 40 req/s 为例，按实际端口调整 `$base`。
+
+```powershell
+$run = Join-Path $PWD 'jmeter/runs/sustained-40-example'
+$base = 'http://localhost:18083'
+New-Item -ItemType Directory -Path $run
+python scripts/seckill_throughput.py prepare --run-directory $run --run-id sustained-40-example --initial-stock 1000000
+python scripts/prepare_seckill_users.py --run-directory $run --base-url $base --count 13500
+python scripts/prepare_sustained_plan.py --run-directory $run --base-url $base --rate 40
+& jmeter/prepare-admin-token.ps1 -BaseUrl $base -Username $env:LOADTEST_ADMIN_USERNAME -Password $env:LOADTEST_ADMIN_PASSWORD -OutputFile "$run/admin-token.csv"
+python scripts/seckill_throughput.py preflight --run-directory $run --required-remaining-seconds 555
+```
+
+确认 `preflight.json` 中 `ready` 为真。批量夹具用户使用本地 C 端签名配置和真实 path API，账号没有可用登录密码。发压前分别在终端启动以下采集命令，创建同一 `monitor-stop` 文件即可停止。
+
+高流量售罄探针可以新建库存为 3 的商品，用 `--rate 150 --duration 35` 生成计划，准备至少 5,600 个新用户，并把预检剩余有效期设为至少 290 秒。
+
+```powershell
+python scripts/seckill_metrics.py --base-url $base --token-file "$run/all-token-paths.csv" --output "$run/metrics.csv" --runtime-output "$run/runtime-metrics.jsonl" --stop-file "$run/monitor-stop"
+python scripts/seckill_throughput.py locks --run-directory $run --stop-file "$run/monitor-stop"
+```
+
+JMX 的 setup 组负责预热一次。XML JTL 保留响应体，售罄响应会按业务码计入入口统计。队列排空后执行最终一致性核对。
+
+```powershell
+$item = (Get-Content -Raw -LiteralPath "$run/fixture.json" | ConvertFrom-Json).itemId
+$jmeter = 'D:/tools/apache-jmeter-5.6.3/bin/jmeter.bat'
+$arguments = @('-n', '-t', "$run/sustained.jmx", '-l', "$run/raw.jtl", '-j', "$run/jmeter.log",
+    "-Jport=$(([uri]$base).Port)", "-JitemId=$item", "-JtokenPathFile=$run/all-token-paths.csv",
+    "-JadminTokenFile=$run/admin-token.csv", '-Jjmeter.save.saveservice.output_format=xml',
+    '-Jjmeter.save.saveservice.response_data=true', '-Jjmeter.save.saveservice.url=true')
+& $jmeter @arguments
+python scripts/seckill_jtl_summary.py "$run/raw.jtl" --oracle-output "$run/results.jtl"
+python scripts/seckill_throughput.py verify --run-directory $run
+```
+
+独立消费者部署时，API 实例使用 `--mall.seckill.consumer.enabled=false`，消费者保持默认值，采集命令加 `--consumer-url` 指向消费者的 Actuator。升级一致性修复时先退出旧版本消费者和补偿进程，再启动新版本。各实例使用独立雪花 ID 配置。
+
+库存分桶和限流使用独立夹具，运行方式与本轮结果见[库存热点对照](../docs/seckill-stock-throughput-20261115.md)。
 
 ## 1. 先准备独立压测数据
 
