@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { formatPrice } from './format.js';
 import { mallApi } from './mall-api.js';
 
 const labels = {
@@ -6,10 +7,6 @@ const labels = {
   active: '正在秒杀',
   ended: '活动已结束',
 };
-
-const priceFormat = new Intl.NumberFormat('zh-CN', {
-  style: 'currency', currency: 'CNY',
-});
 
 function storeTime(value) {
   return Date.parse(`${value}+08:00`);
@@ -37,7 +34,7 @@ function delay(milliseconds, signal) {
   });
 }
 
-export function SeckillPanel({ itemId, token, hasAddress, onAuthError }) {
+export function SeckillPanel({ itemId, token, hasAddress, onGoAddress, onGoOrders, onAuthError }) {
   const [activity, setActivity] = useState(null);
   const [readError, setReadError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -132,53 +129,94 @@ export function SeckillPanel({ itemId, token, hasAddress, onAuthError }) {
     && !busy && !cooling && purchase.status !== 'SUCCESS' && purchase.status !== 'UNCONFIRMED';
 
   return (
-    <div className="activity-data">
-      <div className="activity-heading">
+    <div className="seckill-stage">
+      <div className="seckill-head">
         <div>
-          <h3>商品 {itemId}</h3>
-          {activity && <span className={`state ${phase}`}>{labels[phase]}</span>}
+          <h3 className="tabular">秒杀商品 {itemId}</h3>
+          {activity && (
+            <span className={`status-text ${phase === 'active' ? 'success' : phase === 'soon' ? 'warn' : 'neutral'}`}>
+              {labels[phase]}
+            </span>
+          )}
         </div>
         <button type="button" className="text-button" onClick={refreshActivity} disabled={loading}>
-          {loading ? '加载中…' : '刷新活动'}
+          {loading ? '刷新中…' : '刷新库存'}
         </button>
       </div>
+
       {readError && <p className="notice error" role="alert">{readError}</p>}
+
       {activity && (
         <>
-          <dl className="stats">
-            <div><dt>秒杀价</dt><dd>{priceFormat.format(activity.seckillPrice)}</dd></div>
-            <div><dt>剩余库存</dt><dd>{stock ?? '待预热'}</dd></div>
-            <div><dt>每人限购</dt><dd>{activity.limitPerUser} 件</dd></div>
+          <dl className="metric-strip">
+            <div>
+              <dt>秒杀专享价</dt>
+              <dd className="price-strong tabular">{formatPrice(activity.seckillPrice)}</dd>
+            </div>
+            <div>
+              <dt>当前剩余库存</dt>
+              <dd className="tabular">{stock ?? '待预热'}</dd>
+            </div>
+            <div>
+              <dt>每人限购</dt>
+              <dd className="tabular">{activity.limitPerUser} 件</dd>
+            </div>
           </dl>
+
           {phase !== 'ended' && Number.isFinite(phase === 'soon' ? start : end) && (
-            <div className="countdown">
-              <span>{phase === 'soon' ? '距离开始' : '距离结束'}</span>
-              <strong>{countdownText((phase === 'soon' ? start : end) - now)}</strong>
+            <div className="countdown-bar">
+              <span>{phase === 'soon' ? '距离开抢' : '距本场结束'}</span>
+              <strong className="tabular">{countdownText((phase === 'soon' ? start : end) - now)}</strong>
             </div>
           )}
-          <div className="actions">
+
+          <div className="form-actions">
             <button className="button primary" type="button" disabled={!canBuy} onClick={() => run(true)}>
-              {cooling ? `${cooling} 秒后可重试` : '立即抢购'}
+              {cooling ? `${cooling} 秒后可重试` : busy ? '排队处理中…' : '立即抢购'}
             </button>
-            <button className="button secondary" type="button"
-              disabled={busy || Boolean(cooling) || purchase.status === 'SUCCESS'} onClick={() => run(false)}>
-              查询结果
+            <button
+              className="text-button"
+              type="button"
+              disabled={busy || Boolean(cooling) || purchase.status === 'SUCCESS'}
+              onClick={() => run(false)}
+            >
+              查询异步抢购结果
             </button>
           </div>
-          {!hasAddress && <p className="muted">请先<a href="#account">添加收货地址</a>。</p>}
+
+          {!hasAddress && (
+            <p className="muted">
+              抢购前需要先配置收货地址。
+              <button type="button" className="text-button inline-link" onClick={onGoAddress}>
+                前往添加地址
+              </button>
+            </p>
+          )}
+
           <div aria-live="polite">
-            {purchase.status === 'SUBMITTING' && <p className="notice">正在提交抢购请求…</p>}
-            {purchase.status === 'WAITING' && <p className="notice">正在查询抢购结果，请稍候…</p>}
-            {purchase.status === 'SUCCESS' && <p className="notice success">
-              抢购成功{purchase.orderId ? `，订单号 ${purchase.orderId}` : ''}。
-            </p>}
-            {purchase.status === 'UNCONFIRMED' && <p className="notice">
-              {purchase.reason || '暂未查到最终结果，请稍后点击「查询结果」。'}
-            </p>}
-            {purchase.status === 'NOT_FOUND' && <p className="notice">暂无抢购记录。</p>}
-            {(purchase.status === 'ERROR' || purchase.status === 'FAILED') && <p className="notice error">
-              {purchase.reason || '本次抢购失败。'}
-            </p>}
+            {purchase.status === 'SUBMITTING' && <p className="notice">正在获取动态令牌并提交抢购请求…</p>}
+            {purchase.status === 'WAITING' && <p className="notice">已进入异步下单队列，正在轮询最终结果…</p>}
+            {purchase.status === 'SUCCESS' && (
+              <div className="notice success">
+                <p className="tabular">
+                  抢购成功{purchase.orderId ? `，订单号 ${purchase.orderId}` : ''}。
+                </p>
+                {onGoOrders && (
+                  <button type="button" className="text-button" onClick={onGoOrders}>
+                    前往订单中心付款
+                  </button>
+                )}
+              </div>
+            )}
+            {purchase.status === 'UNCONFIRMED' && (
+              <p className="notice">
+                {purchase.reason || '暂未收到最终结果，请稍后点击「查询异步抢购结果」。'}
+              </p>
+            )}
+            {purchase.status === 'NOT_FOUND' && <p className="notice">当前商品暂无您的抢购记录。</p>}
+            {(purchase.status === 'ERROR' || purchase.status === 'FAILED') && (
+              <p className="notice error">{purchase.reason || '本次抢购未成功。'}</p>
+            )}
           </div>
         </>
       )}

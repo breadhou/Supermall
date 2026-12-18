@@ -1,21 +1,26 @@
-# Supermall 秒杀前端
+# Supermall C 端商城前端
 
-React + Vite 页面，使用现有 C 端账号、收货地址和秒杀接口。输入已有的秒杀商品 ID，或从 `/?itemId=<商品ID>` 打开页面。秒杀商品须处于活动时间内并已预热库存。页面按北京时间解释后端的活动时间。
+React + Vite 构建的完整 C 端商城前端，对接现有后端全部 C 端接口：
+
+- **商品与分类**：分类筛选、关键词搜索、分页浏览、商品详情与多 SKU 规格选择、用户评价查看
+- **购物车与结算**：侧边抽屉实时增删改数量、自动带入默认收货地址、满减/折扣券实时抵扣试算与一键下单
+- **优惠券中心**：领取平台优惠券，按未使用 / 已使用 / 已过期查看我的优惠券
+- **订单中心**：状态筛选、订单详情、在线模拟支付、支付记录、物流单号追踪、取消订单、确认收货与售后退款资格核验
+- **秒杀专场**：支持 `/?itemId=<商品ID>` 直达，按北京时间解释活动时间，包含动态路径令牌、429 冷却重试与异步结果轮询
+- **账号与地址簿**：登录 / 注册、多收货地址增删改与默认地址切换
 
 ## 本地开发
 
-先按 [项目本地启动说明](../.agents/skills/local-supermall/SKILL.md) 启动后端。在 `frontend` 目录执行以下命令，需要 Node.js 22.12 或更新版本。
+先按 [项目本地启动说明](../.agents/skills/local-supermall/SKILL.md) 启动后端。在 `frontend` 目录执行（需要 Node.js 22.12+）：
 
 ```powershell
 npm ci
 npm run dev
 ```
 
-访问 `http://127.0.0.1:5173`。Vite 默认将 `/api` 转发到 `http://127.0.0.1:8080`。若后端监听 8081，在运行 Vite 前执行 `$env:MALL_API_ORIGIN = 'http://127.0.0.1:8081'`。
+访问 `http://127.0.0.1:5173`。Vite 默认将 `/api` 代理到 `http://127.0.0.1:8080`。若后端监听 8081，可在启动前设置 `$env:MALL_API_ORIGIN = 'http://127.0.0.1:8081'`。
 
 ## 通过 Nginx 启动
-
-在 `frontend` 目录执行。`nginx.exe` 使用 [Nginx Windows 发行包](https://nginx.org/en/download.html) 内的可执行文件，此处假设它已在 PATH 中。
 
 ```powershell
 npm ci
@@ -26,14 +31,11 @@ nginx.exe -p $prefix -c nginx.conf -t
 nginx.exe -p $prefix -c nginx.conf
 ```
 
-访问 `http://127.0.0.1:8090`。Nginx 提供 `dist/` 静态资源并把 `/api/` 同源转发到 `127.0.0.1:8080`。后端使用其他端口时，修改 `nginx.conf` 中 `upstream mall_api` 的 `server`。绑定默认仅对本机开放。
-
-```powershell
-nginx.exe -p $prefix -c nginx.conf -s quit
-```
-
-下单执行路由共享 `250r/s` 配额和 25 个突发排队位置。网关拒绝时返回 HTTP 429 和 `Retry-After: 1`。获取动态 path、活动详情和查询结果仍各自走原 API。该阈值用于本地联调，混合流量下的正式阈值需要实测。
+访问 `http://127.0.0.1:8090`。Nginx 提供 `dist/` 静态资源（含 gzip 与静态资产长缓存），将 `/api/` 同源代理至 `127.0.0.1:8080`，并对秒杀下单执行路由保留 `250r/s`、`burst=25` 网关限流。
 
 ## 验证
 
-在 `frontend` 执行 `npm test` 和 `npm run build`。后端可用时，用已预热的商品和 C 端账号实际验证查询活动、登录、收货地址、抢购和异步结果。
+```powershell
+npm test
+npm run build
+```
