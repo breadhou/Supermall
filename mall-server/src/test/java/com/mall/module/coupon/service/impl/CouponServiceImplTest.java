@@ -5,6 +5,7 @@ import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
 import com.mall.infra.redis.CouponStockRedisService;
+import com.mall.infra.redis.RedisLock;
 import com.mall.module.coupon.entity.po.Coupon;
 import com.mall.module.coupon.entity.po.UserCoupon;
 import com.mall.module.coupon.mapper.CouponMapper;
@@ -20,16 +21,22 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -44,6 +51,9 @@ class CouponServiceImplTest {
 
     @Mock
     private CouponStockRedisService couponStockRedisService;
+
+    @Mock
+    private RedisLock redisLock;
 
     private CouponServiceImpl couponService;
     private MockedStatic<UserContext> userContextMock;
@@ -92,6 +102,7 @@ class CouponServiceImplTest {
     void receiveCoupon_shouldInsertUserCouponAndReserveStock() {
         when(couponMapper.selectById(COUPON_ID)).thenReturn(coupon);
         when(userCouponMapper.selectOne(any())).thenReturn(null);
+        when(couponStockRedisService.tryReserveIfPresent(COUPON_ID)).thenReturn(-1L);
         when(userCouponMapper.selectCount(any())).thenReturn(0L);
         when(couponStockRedisService.reserve(COUPON_ID, 100, 0L)).thenReturn(true);
 
@@ -104,6 +115,38 @@ class CouponServiceImplTest {
     }
 
     @Test
+    void receiveCoupon_shouldUseFastPathWithoutCountQuery_whenKeyPresent() {
+        when(couponMapper.selectById(COUPON_ID)).thenReturn(coupon);
+        when(userCouponMapper.selectOne(any())).thenReturn(null);
+        when(couponStockRedisService.tryReserveIfPresent(COUPON_ID)).thenReturn(1L);
+
+        var result = couponService.receiveCoupon(COUPON_ID);
+
+        assertEquals(COUPON_ID, result.getCouponId());
+        assertEquals("UNUSED", result.getStatus());
+        verify(userCouponMapper, never()).selectCount(any());
+        verify(couponStockRedisService, never()).reserve(anyLong(), anyInt(), anyLong());
+        verify(userCouponMapper).insert(any(UserCoupon.class));
+    }
+
+    @Test
+    void receiveCoupon_shouldFailFastWithoutCountQuery_whenFastPathSoldOut() {
+        when(couponMapper.selectById(COUPON_ID)).thenReturn(coupon);
+        when(userCouponMapper.selectOne(any())).thenReturn(null);
+        when(couponStockRedisService.tryReserveIfPresent(COUPON_ID)).thenReturn(0L);
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> couponService.receiveCoupon(COUPON_ID)
+        );
+
+        assertEquals(ResultStatus.COUPON_STOCK_EMPTY, exception.getStatus());
+        verify(userCouponMapper, never()).selectCount(any());
+        verify(couponStockRedisService, never()).reserve(anyLong(), anyInt(), anyLong());
+        verify(userCouponMapper, never()).insert(any(UserCoupon.class));
+    }
+
+    @Test
     void receiveCoupon_shouldBeIdempotentWhenAlreadyOwned() {
         when(couponMapper.selectById(COUPON_ID)).thenReturn(coupon);
         when(userCouponMapper.selectOne(any())).thenReturn(userCoupon);
@@ -112,6 +155,7 @@ class CouponServiceImplTest {
 
         assertEquals(USER_COUPON_ID, result.getId());
         assertEquals("UNUSED", result.getStatus());
+        verify(couponStockRedisService, never()).tryReserveIfPresent(anyLong());
         verify(couponStockRedisService, never()).reserve(anyLong(), any(Integer.class), anyLong());
         verify(userCouponMapper, never()).insert(any(UserCoupon.class));
     }
@@ -120,6 +164,7 @@ class CouponServiceImplTest {
     void receiveCoupon_shouldFailWhenStockIsEmpty() {
         when(couponMapper.selectById(COUPON_ID)).thenReturn(coupon);
         when(userCouponMapper.selectOne(any())).thenReturn(null);
+        when(couponStockRedisService.tryReserveIfPresent(COUPON_ID)).thenReturn(-1L);
         when(userCouponMapper.selectCount(any())).thenReturn(100L);
         when(couponStockRedisService.reserve(COUPON_ID, 100, 100L)).thenReturn(false);
 
@@ -133,17 +178,96 @@ class CouponServiceImplTest {
     }
 
     @Test
-    void receiveCoupon_shouldRollbackRedisWhenDatabaseInsertFails() {
+    void receiveCoupon_shouldRollbackRedisBoundedWhenDatabaseInsertFails() {
         when(couponMapper.selectById(COUPON_ID)).thenReturn(coupon);
         when(userCouponMapper.selectOne(any())).thenReturn(null);
-        when(userCouponMapper.selectCount(any())).thenReturn(0L);
-        when(couponStockRedisService.reserve(COUPON_ID, 100, 0L)).thenReturn(true);
+        when(couponStockRedisService.tryReserveIfPresent(COUPON_ID)).thenReturn(1L);
         doThrow(new IllegalStateException("database unavailable"))
                 .when(userCouponMapper).insert(any(UserCoupon.class));
 
         assertThrows(IllegalStateException.class, () -> couponService.receiveCoupon(COUPON_ID));
 
-        verify(couponStockRedisService).rollback(COUPON_ID);
+        verify(couponStockRedisService).rollback(COUPON_ID, 100);
+    }
+
+    @Test
+    void listCoupons_shouldBatchFetchStocksAndFallbackOnlyForMissing() {
+        Coupon c1 = coupon;
+        Coupon c2 = new Coupon()
+                .setId(2002L)
+                .setName("满200减20")
+                .setType("FULL_REDUCTION")
+                .setDiscount(new BigDecimal("20.00"))
+                .setMinAmount(new BigDecimal("200.00"))
+                .setTotal(50)
+                .setExpireDay(30);
+        when(couponMapper.selectList(any())).thenReturn(List.of(c1, c2));
+        when(couponStockRedisService.getStocks(List.of(2001L, 2002L))).thenReturn(Map.of(2001L, 42L));
+        when(userCouponMapper.selectCount(any())).thenReturn(5L);
+
+        var result = couponService.listCoupons();
+
+        assertEquals(2, result.size());
+        assertEquals(42L, result.get(0).getRemaining());
+        assertEquals(45L, result.get(1).getRemaining());
+        verify(couponStockRedisService).getStocks(List.of(2001L, 2002L));
+        verify(userCouponMapper, times(1)).selectCount(any());
+    }
+
+    @Test
+    void listUserCoupons_shouldSinglePassLoadDistinctCouponsAndBatchExpire() {
+        UserCoupon active = new UserCoupon()
+                .setId(3001L).setUserId(USER_ID).setCouponId(COUPON_ID)
+                .setStatus("UNUSED").setCreatedAt(LocalDateTime.now().minusHours(1));
+        UserCoupon expired = new UserCoupon()
+                .setId(3002L).setUserId(USER_ID).setCouponId(COUPON_ID)
+                .setStatus("UNUSED").setCreatedAt(LocalDateTime.now().minusDays(40));
+        when(userCouponMapper.selectList(any())).thenReturn(List.of(active, expired));
+        when(couponMapper.selectByIds(List.of(COUPON_ID))).thenReturn(List.of(coupon));
+        when(userCouponMapper.update(isNull(), any(UpdateWrapper.class))).thenReturn(1);
+
+        var result = couponService.listUserCoupons("UNUSED");
+
+        assertEquals(1, result.size());
+        assertEquals(3001L, result.get(0).getId());
+        assertEquals("EXPIRED", expired.getStatus());
+        verify(userCouponMapper, times(1)).selectList(any());
+        verify(couponMapper, times(1)).selectByIds(List.of(COUPON_ID));
+        verify(couponMapper, never()).selectById(anyLong());
+        verify(userCouponMapper, times(1)).update(isNull(), any(UpdateWrapper.class));
+    }
+
+    @Test
+    void expireCoupons_shouldSkipWhenDistributedLockUnavailable() {
+        couponService.setRedisLock(redisLock);
+        when(redisLock.lock(eq("mall:lock:coupon:expire"), eq(55L), eq(TimeUnit.SECONDS)))
+                .thenReturn(null);
+
+        couponService.expireCoupons();
+
+        verify(userCouponMapper, never()).selectList(any());
+        verify(redisLock, never()).unlock(any(), any());
+    }
+
+    @Test
+    void expireCoupons_shouldBatchExpireAndReleaseLock() {
+        couponService.setRedisLock(redisLock);
+        UserCoupon expired = new UserCoupon()
+                .setId(3002L).setUserId(USER_ID).setCouponId(COUPON_ID)
+                .setStatus("UNUSED").setCreatedAt(LocalDateTime.now().minusDays(40));
+        when(redisLock.lock(eq("mall:lock:coupon:expire"), eq(55L), eq(TimeUnit.SECONDS)))
+                .thenReturn("lock-token");
+        when(userCouponMapper.selectList(any())).thenReturn(List.of(expired));
+        when(couponMapper.selectByIds(List.of(COUPON_ID))).thenReturn(List.of(coupon));
+        when(userCouponMapper.update(isNull(), any(UpdateWrapper.class))).thenReturn(1);
+
+        couponService.expireCoupons();
+
+        assertEquals("EXPIRED", expired.getStatus());
+        verify(userCouponMapper, times(1)).selectList(any());
+        verify(couponMapper, times(1)).selectByIds(List.of(COUPON_ID));
+        verify(userCouponMapper, times(1)).update(isNull(), any(UpdateWrapper.class));
+        verify(redisLock).unlock("mall:lock:coupon:expire", "lock-token");
     }
 
     @Test

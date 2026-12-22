@@ -16,13 +16,7 @@
                a.receiver      AS receiver,
                a.phone         AS phone,
                CONCAT(IFNULL(a.province, ''), IFNULL(a.city, ''),
-                      IFNULL(a.district, ''), IFNULL(a.detail, '')) AS address,
-               (SELECT SUM(oi2.price * oi2.quantity)
-                  FROM order_item oi2
-                  JOIN product_sku ps2 ON ps2.id = oi2.sku_id
-                  JOIN product p2 ON p2.id = ps2.product_id
-                 WHERE oi2.order_id = o.id
-                   AND p2.merchant_id = #{merchantId})  AS storeAmount
+                      IFNULL(a.district, ''), IFNULL(a.detail, '')) AS address
           FROM `order` o
           LEFT JOIN address a ON a.id = o.address_id
          WHERE EXISTS (SELECT 1

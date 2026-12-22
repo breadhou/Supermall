@@ -27,7 +27,7 @@ public class GlobalExceptionHandler {
         if (e.getStatus() == ResultStatus.SECKILL_RATE_LIMITED) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(Result.fail(e.getStatus()));
         }
-        log.error(e.getStatus().getMessage());
+        log.debug("business_exception: code={}, message={}", e.getStatus().getCode(), e.getStatus().getMessage());
         return ResponseEntity.ok(Result.fail(e.getStatus()));
     }
     // 4. 请求方法不支持：属协议层错误，返回语义化的 405，不当作系统异常

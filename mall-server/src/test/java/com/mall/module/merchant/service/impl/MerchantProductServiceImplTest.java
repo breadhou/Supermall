@@ -3,6 +3,8 @@ package com.mall.module.merchant.service.impl;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.merchant.entity.dto.MerchantProductDTO;
 import com.mall.module.merchant.entity.dto.MerchantProductPageDTO;
 import com.mall.module.merchant.entity.vo.MerchantProductVO;
@@ -13,6 +15,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import jakarta.validation.Validation;
 import com.mall.module.product.entity.po.Product;
+import com.mall.module.product.entity.po.ProductSku;
 import com.mall.module.product.mapper.ProductMapper;
 import com.mall.module.product.mapper.ProductSkuMapper;
 import com.mall.security.utils.MerchantContext;
@@ -24,6 +27,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -32,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -51,6 +57,8 @@ class MerchantProductServiceImplTest {
     private ProductMapper productMapper;
     @Mock
     private ProductSkuMapper productSkuMapper;
+    @Mock
+    private RedisService redisService;
 
     private MerchantProductServiceImpl service;
     private MockedStatic<SnowflakeIdUtil> snowflakeIdUtilMock;
@@ -178,5 +186,125 @@ class MerchantProductServiceImplTest {
                 BusinessException.class, () -> service.update(PRODUCT_ID, dto));
 
         assertEquals(ResultStatus.MERCHANT_PRODUCT_FORBIDDEN, exception.getStatus());
+    }
+
+    @Test
+    void update_shouldKeepNewlyInsertedSkuAndEvictProductAndSkuCaches() {
+        service.setRedisService(redisService);
+        when(productMapper.selectById(PRODUCT_ID))
+                .thenReturn(new Product().setId(PRODUCT_ID).setMerchantId(MERCHANT_A).setStatus("ON_SHELF"));
+
+        ProductSku updatedSku = new ProductSku().setId(8001L).setProductId(PRODUCT_ID)
+                .setSpecs("{\"颜色\":\"黑\"}").setPrice(new BigDecimal("19.90")).setStock(5);
+        ProductSku deletedSku = new ProductSku().setId(8002L).setProductId(PRODUCT_ID)
+                .setSpecs("{\"颜色\":\"白\"}").setPrice(new BigDecimal("29.90")).setStock(3);
+        ProductSku newlyInsertedSku = new ProductSku().setId(7001L).setProductId(PRODUCT_ID)
+                .setSpecs("{\"颜色\":\"红\"}").setPrice(new BigDecimal("39.90")).setStock(7);
+
+        when(productSkuMapper.selectById(8001L)).thenReturn(updatedSku);
+        when(productSkuMapper.selectList(any(LambdaQueryWrapper.class)))
+                .thenReturn(List.of(newlyInsertedSku, updatedSku, deletedSku));
+
+        MerchantProductDTO.SkuDTO keepExisting = new MerchantProductDTO.SkuDTO();
+        keepExisting.setId(8001L);
+        keepExisting.setSpecs("{\"颜色\":\"黑\"}");
+        keepExisting.setPrice(new BigDecimal("20.00"));
+        keepExisting.setStock(10);
+
+        MerchantProductDTO.SkuDTO addNew = new MerchantProductDTO.SkuDTO();
+        addNew.setSpecs("{\"颜色\":\"红\"}");
+        addNew.setPrice(new BigDecimal("39.90"));
+        addNew.setStock(7);
+
+        MerchantProductDTO dto = dto();
+        dto.setSkus(List.of(keepExisting, addNew));
+
+        service.update(PRODUCT_ID, dto);
+
+        verify(productSkuMapper, never()).deleteById(7001L);
+        verify(productSkuMapper, never()).deleteById(8001L);
+        verify(productSkuMapper).deleteById(8002L);
+        verify(redisService).delete(ProductKey.detail, String.valueOf(PRODUCT_ID));
+        verify(redisService).delete(ProductKey.sku, "8001");
+        verify(redisService).delete(ProductKey.sku, "8002");
+    }
+
+    @Test
+    void offShelf_shouldEvictProductDetailCache() {
+        service.setRedisService(redisService);
+        when(productMapper.selectById(PRODUCT_ID))
+                .thenReturn(new Product().setId(PRODUCT_ID).setMerchantId(MERCHANT_A).setStatus("ON_SHELF"));
+
+        service.offShelf(PRODUCT_ID);
+
+        verify(productMapper).updateById(any(Product.class));
+        verify(redisService).delete(ProductKey.detail, String.valueOf(PRODUCT_ID));
+    }
+
+    @Test
+    void update_shouldDeferCacheEvictionUntilAfterCommit() {
+        service.setRedisService(redisService);
+        when(productMapper.selectById(PRODUCT_ID))
+                .thenReturn(new Product().setId(PRODUCT_ID).setMerchantId(MERCHANT_A).setStatus("ON_SHELF"));
+        ProductSku updatedSku = new ProductSku().setId(8001L).setProductId(PRODUCT_ID)
+                .setSpecs("{\"颜色\":\"黑\"}").setPrice(new BigDecimal("19.90")).setStock(5);
+        when(productSkuMapper.selectById(8001L)).thenReturn(updatedSku);
+        when(productSkuMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(updatedSku));
+
+        MerchantProductDTO.SkuDTO keepExisting = new MerchantProductDTO.SkuDTO();
+        keepExisting.setId(8001L);
+        keepExisting.setSpecs("{\"颜色\":\"黑\"}");
+        keepExisting.setPrice(new BigDecimal("20.00"));
+        keepExisting.setStock(10);
+        MerchantProductDTO dto = dto();
+        dto.setSkus(List.of(keepExisting));
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.update(PRODUCT_ID, dto);
+
+            verify(redisService, never()).delete(any(ProductKey.class), anyString());
+
+            List<TransactionSynchronization> syncs = TransactionSynchronizationManager.getSynchronizations();
+            assertEquals(1, syncs.size());
+            syncs.forEach(TransactionSynchronization::afterCommit);
+
+            verify(redisService).delete(ProductKey.detail, String.valueOf(PRODUCT_ID));
+            verify(redisService).delete(ProductKey.sku, "8001");
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
+    void update_shouldNotEvictCacheWhenTransactionRollsBack() {
+        service.setRedisService(redisService);
+        when(productMapper.selectById(PRODUCT_ID))
+                .thenReturn(new Product().setId(PRODUCT_ID).setMerchantId(MERCHANT_A).setStatus("ON_SHELF"));
+        ProductSku updatedSku = new ProductSku().setId(8001L).setProductId(PRODUCT_ID)
+                .setSpecs("{\"颜色\":\"黑\"}").setPrice(new BigDecimal("19.90")).setStock(5);
+        when(productSkuMapper.selectById(8001L)).thenReturn(updatedSku);
+        when(productSkuMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(updatedSku));
+
+        MerchantProductDTO.SkuDTO keepExisting = new MerchantProductDTO.SkuDTO();
+        keepExisting.setId(8001L);
+        keepExisting.setSpecs("{\"颜色\":\"黑\"}");
+        keepExisting.setPrice(new BigDecimal("20.00"));
+        keepExisting.setStock(10);
+        MerchantProductDTO dto = dto();
+        dto.setSkus(List.of(keepExisting));
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.update(PRODUCT_ID, dto);
+
+            List<TransactionSynchronization> syncs = TransactionSynchronizationManager.getSynchronizations();
+            assertEquals(1, syncs.size());
+            syncs.forEach(s -> s.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
+
+            verify(redisService, never()).delete(any(ProductKey.class), anyString());
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 }

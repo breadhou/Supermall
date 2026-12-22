@@ -17,11 +17,14 @@ import com.mall.module.product.mapper.ProductSkuMapper;
 import com.mall.security.utils.UserContext;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 @Service
@@ -37,6 +40,7 @@ public class CartServiceImpl implements CartService {
     private ProductMapper productMapper;
 
     @Override
+    @Transactional
     public CartItemVO addItem(AddCartItemDTO dto) {
         Long userId = UserContext.getUserId();
 
@@ -46,28 +50,27 @@ public class CartServiceImpl implements CartService {
             throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
         }
 
-        // 检查是否已在购物车中
-        CartItem existing = cartItemMapper.selectOne(
-                new LambdaQueryWrapper<CartItem>()
-                        .eq(CartItem::getUserId, userId)
-                        .eq(CartItem::getSkuId, dto.getSkuId())
-        );
-
-        CartItem item;
-        if (existing != null) {
-            existing.setQuantity(existing.getQuantity() + dto.getQuantity());
-            cartItemMapper.updateById(existing);
-            item = existing;
-        } else {
-            item = new CartItem()
-                    .setId(SnowflakeIdUtil.nextId())
-                    .setUserId(userId)
-                    .setSkuId(dto.getSkuId())
-                    .setQuantity(dto.getQuantity());
-            cartItemMapper.insert(item);
+        // 先尝试原子累加，避免并发下 read-modify-write 丢失更新
+        int updated = cartItemMapper.incrementQuantity(userId, dto.getSkuId(), dto.getQuantity());
+        if (updated > 0) {
+            CartItem existing = findUserSkuItem(userId, dto.getSkuId());
+            return toVO(existing, sku);
         }
 
-        return toVO(item, sku);
+        CartItem item = new CartItem()
+                .setId(SnowflakeIdUtil.nextId())
+                .setUserId(userId)
+                .setSkuId(dto.getSkuId())
+                .setQuantity(dto.getQuantity());
+        try {
+            cartItemMapper.insert(item);
+            return toVO(item, sku);
+        } catch (DuplicateKeyException ex) {
+            // 并发首次加购撞唯一键 uk_user_sku，回退为原子累加并重读
+            cartItemMapper.incrementQuantity(userId, dto.getSkuId(), dto.getQuantity());
+            CartItem existing = findUserSkuItem(userId, dto.getSkuId());
+            return toVO(existing, sku);
+        }
     }
 
     @Override
@@ -85,15 +88,20 @@ public class CartServiceImpl implements CartService {
         }
 
         // 批量查 SKU 和 Product 信息，避免 N+1
-        List<Long> skuIds = items.stream().map(CartItem::getSkuId).toList();
-        List<ProductSku> skus = productSkuMapper.selectBatchIds(skuIds);
+        List<Long> skuIds = items.stream().map(CartItem::getSkuId).distinct().toList();
+        List<ProductSku> skus = skuIds.isEmpty() ? List.of() : productSkuMapper.selectBatchIds(skuIds);
         Map<Long, ProductSku> skuMap = skus.stream()
                 .collect(Collectors.toMap(ProductSku::getId, s -> s));
 
-        List<Long> productIds = skus.stream().map(ProductSku::getProductId).distinct().toList();
-        List<Product> products = productMapper.selectBatchIds(productIds);
-        Map<Long, Product> productMap = products.stream()
-                .collect(Collectors.toMap(Product::getId, p -> p));
+        List<Long> productIds = skus.stream()
+                .map(ProductSku::getProductId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        Map<Long, Product> productMap = productIds.isEmpty()
+                ? Map.of()
+                : productMapper.selectBatchIds(productIds).stream()
+                        .collect(Collectors.toMap(Product::getId, p -> p));
 
         List<CartItemVO> result = new ArrayList<>();
         for (CartItem item : items) {
@@ -132,6 +140,15 @@ public class CartServiceImpl implements CartService {
         cartItemMapper.delete(
                 new LambdaQueryWrapper<CartItem>()
                         .eq(CartItem::getUserId, userId)
+        );
+    }
+
+    /** 查询指定用户与 SKU 的购物车项 */
+    private CartItem findUserSkuItem(Long userId, Long skuId) {
+        return cartItemMapper.selectOne(
+                new LambdaQueryWrapper<CartItem>()
+                        .eq(CartItem::getUserId, userId)
+                        .eq(CartItem::getSkuId, skuId)
         );
     }
 

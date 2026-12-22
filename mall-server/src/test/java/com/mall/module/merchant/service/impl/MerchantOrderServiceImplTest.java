@@ -1,9 +1,13 @@
 package com.mall.module.merchant.service.impl;
 
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.module.logistics.entity.dto.ShipOrderDTO;
 import com.mall.module.logistics.service.LogisticsService;
+import com.mall.module.merchant.entity.dto.MerchantOrderPageDTO;
+import com.mall.module.merchant.entity.vo.MerchantOrderItemVO;
+import com.mall.module.merchant.entity.vo.MerchantOrderVO;
 import com.mall.module.merchant.mapper.MerchantOrderMapper;
 import com.mall.module.order.entity.po.Order;
 import com.mall.module.order.mapper.OrderMapper;
@@ -14,6 +18,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.math.BigDecimal;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -101,5 +108,33 @@ class MerchantOrderServiceImplTest {
                 BusinessException.class, () -> service.ship(ORDER_NO, new ShipOrderDTO()));
 
         assertEquals(ResultStatus.ORDER_NOT_EXIST, exception.getStatus());
+    }
+
+    @Test
+    void listOrders_shouldComputeStoreAmountFromFetchedItems() {
+        MerchantOrderVO withItems = new MerchantOrderVO().setOrderId(9001L).setOrderNo("SN9001");
+        MerchantOrderVO emptyWithPresetAmount = new MerchantOrderVO()
+                .setOrderId(9002L).setOrderNo("SN9002").setStoreAmount(new BigDecimal("88.00"));
+        MerchantOrderVO emptyWithoutAmount = new MerchantOrderVO().setOrderId(9003L).setOrderNo("SN9003");
+
+        Page<MerchantOrderVO> page = new Page<>(1, 20);
+        page.setRecords(List.of(withItems, emptyWithPresetAmount, emptyWithoutAmount));
+        page.setTotal(3);
+
+        when(merchantOrderMapper.selectStoreOrders(any(Page.class), eq(MERCHANT_A), any()))
+                .thenReturn(page);
+        when(merchantOrderMapper.selectStoreOrderItems(List.of(9001L, 9002L, 9003L), MERCHANT_A))
+                .thenReturn(List.of(
+                        new MerchantOrderItemVO().setOrderId(9001L).setPrice(new BigDecimal("19.50")).setQuantity(2),
+                        new MerchantOrderItemVO().setOrderId(9001L).setPrice(new BigDecimal("10.00")).setQuantity(3)
+                ));
+
+        var result = service.listOrders(new MerchantOrderPageDTO());
+
+        assertEquals(3, result.getRecords().size());
+        assertEquals(0, new BigDecimal("69.00").compareTo(result.getRecords().get(0).getStoreAmount()));
+        assertEquals(2, result.getRecords().get(0).getItems().size());
+        assertEquals(0, new BigDecimal("88.00").compareTo(result.getRecords().get(1).getStoreAmount()));
+        assertEquals(0, BigDecimal.ZERO.compareTo(result.getRecords().get(2).getStoreAmount()));
     }
 }

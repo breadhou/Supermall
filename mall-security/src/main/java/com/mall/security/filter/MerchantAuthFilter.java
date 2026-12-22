@@ -24,6 +24,9 @@ import java.util.List;
  */
 public class MerchantAuthFilter extends OncePerRequestFilter {
 
+    private static final List<SimpleGrantedAuthority> MERCHANT_AUTHORITIES =
+            List.of(new SimpleGrantedAuthority("ROLE_MERCHANT"));
+
     private final MerchantJwtUtil merchantJwtUtil;
 
     public MerchantAuthFilter(MerchantJwtUtil merchantJwtUtil) {
@@ -37,8 +40,8 @@ public class MerchantAuthFilter extends OncePerRequestFilter {
         String header = request.getHeader("Authorization");
         if (header != null && header.startsWith("Bearer ")) {
             String token = header.substring(7);
-            if (merchantJwtUtil.validate(token)) {
-                Claims claims = merchantJwtUtil.parse(token);
+            Claims claims = merchantJwtUtil.parseOrNull(token);
+            if (claims != null) {
                 Long adminUserId = Long.valueOf(claims.getSubject());
                 Long merchantId = claims.get("merchantId", Long.class);
 
@@ -47,7 +50,7 @@ public class MerchantAuthFilter extends OncePerRequestFilter {
                 if (merchantId != null) {
                     MerchantContext.set(adminUserId, merchantId);
                     UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
-                            adminUserId, null, List.of(new SimpleGrantedAuthority("ROLE_MERCHANT")));
+                            adminUserId, null, MERCHANT_AUTHORITIES);
                     SecurityContextHolder.getContext().setAuthentication(auth);
                 }
             }

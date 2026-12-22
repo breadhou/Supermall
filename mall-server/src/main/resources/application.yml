@@ -1,35 +1,43 @@
 server:
   port: 8080
+  tomcat:
+    threads:
+      min-spare: 50
+      max: 200
+    accept-count: 200
 
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 4
   datasource:
-    url: jdbc:mysql://localhost:3306/mall?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai
+    url: jdbc:mysql://localhost:3306/mall?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&connectTimeout=3000&socketTimeout=10000&cachePrepStmts=true&prepStmtCacheSize=250&prepStmtCacheSqlLimit=2048&useServerPrepStmts=true&rewriteBatchedStatements=true
     username: root
     password: ${SPRING_DATASOURCE_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
-      minimum-idle: 5
+      minimum-idle: 16
       maximum-pool-size: 32
       idle-timeout: 300000
       max-lifetime: 1200000
-      connection-timeout: 30000
+      connection-timeout: 5000
 
   data:
     redis:
       host: localhost
       port: 6379
       database: 1
-      lettuce:
-        pool:
-          max-active: 64
-          max-idle: 32
-          min-idle: 8
+      # Uses Lettuce shared native connection (commons-pool2 intentionally omitted).
 
   rabbitmq:
     host: localhost
     port: 5672
     username: guest
     password: ${SPRING_RABBITMQ_PASSWORD}
+    cache:
+      channel:
+        size: 128
     publisher-confirm-type: correlated
     publisher-returns: true
     listener:
@@ -48,7 +56,7 @@ mybatis-plus:
   type-aliases-package: com.mall.module.*.entity
   configuration:
     map-underscore-to-camel-case: true
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
   global-config:
     db-config:
       logic-delete-field: deleted
@@ -96,6 +104,8 @@ mall:
     consumer:
       concurrency: 8
       prefetch: 100
+      batch-size: 32
+      batch-receive-timeout-ms: 10
 
 management:
   endpoints:
@@ -109,6 +119,6 @@ management:
 logging:
   level:
     root: info
-    com.mall: debug
+    com.mall: info
   pattern:
     console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"

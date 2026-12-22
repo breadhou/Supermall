@@ -29,6 +29,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -36,6 +37,10 @@ import java.util.UUID;
 
 @Service
 public class SeckillServiceImpl implements SeckillService {
+
+    private static final long ITEM_META_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(3);
+
+    private final ConcurrentHashMap<Long, CachedItemMeta> itemMetaCache = new ConcurrentHashMap<>();
 
     @Autowired
     private SeckillActivityMapper activityMapper;
@@ -95,6 +100,7 @@ public class SeckillServiceImpl implements SeckillService {
         redisService.setValue(SeckillKey.stockKey(itemId), stock);
         redisService.setValue(SeckillKey.itemSnapshotKey(itemId), snapshot);
         redisStateService.registerItem(itemId);
+        itemMetaCache.remove(itemId);
     }
 
     @Override
@@ -104,16 +110,11 @@ public class SeckillServiceImpl implements SeckillService {
             throw new BusinessException(ResultStatus.PARAM_ERROR);
         }
 
-        SeckillItem item = itemMapper.selectById(itemId);
-        if (item == null) {
-            throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
-        }
+        CachedItemMeta meta = loadItemMeta(itemId);
+        SeckillItem item = meta.item();
+        SeckillActivity activity = meta.activity();
 
         LocalDateTime now = LocalDateTime.now();
-        SeckillActivity activity = activityMapper.selectById(item.getActivityId());
-        if (activity == null) {
-            throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
-        }
         if (now.isBefore(activity.getStartTime()) || now.isAfter(activity.getEndTime())) {
             throw new BusinessException(ResultStatus.SECKILL_END);
         }
@@ -158,15 +159,9 @@ public class SeckillServiceImpl implements SeckillService {
             throw new BusinessException(ResultStatus.PARAM_ERROR);
         }
 
-        SeckillItem item = itemMapper.selectById(itemId);
-        if (item == null) {
-            throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
-        }
-
-        SeckillActivity activity = activityMapper.selectById(item.getActivityId());
-        if (activity == null) {
-            throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
-        }
+        CachedItemMeta meta = loadItemMeta(itemId);
+        SeckillItem item = meta.item();
+        SeckillActivity activity = meta.activity();
 
         SeckillCountdownVO vo = new SeckillCountdownVO();
         vo.setActivityStatus(activity.getStatus());
@@ -195,6 +190,10 @@ public class SeckillServiceImpl implements SeckillService {
                 || snapshot.getSeckillPrice() == null
                 || snapshot.getLimitPerUser() == null || snapshot.getAddressId() == null) {
             recordEntry("snapshot_missing");
+            throw new BusinessException(ResultStatus.SECKILL_FAIL);
+        }
+        if (snapshot.getPath() != null && !snapshot.getPath().equals(path)) {
+            recordEntry("path_invalid");
             throw new BusinessException(ResultStatus.SECKILL_FAIL);
         }
 
@@ -306,13 +305,32 @@ public class SeckillServiceImpl implements SeckillService {
         }
         if (resultState == 1) {
             vo.setStatus("SUCCESS");
+            String orderIdKey = SeckillKey.orderIdKey(itemId, userId);
+            Long cachedOrderId = null;
+            try {
+                cachedOrderId = redisService.getValue(orderIdKey, Long.class);
+            } catch (RuntimeException ignored) {
+                // Fail open to the durable seckill_order row when the orderId cache glitches.
+            }
+            if (cachedOrderId != null) {
+                vo.setOrderId(cachedOrderId);
+                return vo;
+            }
             SeckillOrder seckillOrder = orderMapper.selectOne(
                     new LambdaQueryWrapper<SeckillOrder>()
                             .eq(SeckillOrder::getUserId, userId)
                             .eq(SeckillOrder::getSeckillItemId, itemId)
             );
             if (seckillOrder != null) {
-                vo.setOrderId(seckillOrder.getOrderId());
+                Long orderId = seckillOrder.getOrderId();
+                vo.setOrderId(orderId);
+                if (orderId != null) {
+                    try {
+                        redisService.setValue(orderIdKey, orderId, resultTtlSeconds, TimeUnit.SECONDS);
+                    } catch (RuntimeException ignored) {
+                        // Best-effort read-through cache; polling stays correct without it.
+                    }
+                }
             }
             return vo;
         }
@@ -320,6 +338,28 @@ public class SeckillServiceImpl implements SeckillService {
         vo.setStatus("FAILED");
         vo.setReason("库存不足或订单处理失败");
         return vo;
+    }
+
+    private CachedItemMeta loadItemMeta(Long itemId) {
+        long now = System.nanoTime();
+        CachedItemMeta cached = itemMetaCache.get(itemId);
+        if (cached != null && now - cached.expiresAtNanos() < 0) {
+            return cached;
+        }
+        SeckillItem item = itemMapper.selectById(itemId);
+        if (item == null) {
+            throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
+        }
+        SeckillActivity activity = activityMapper.selectById(item.getActivityId());
+        if (activity == null) {
+            throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
+        }
+        CachedItemMeta fresh = new CachedItemMeta(item, activity, now + ITEM_META_CACHE_TTL_NANOS);
+        itemMetaCache.put(itemId, fresh);
+        return fresh;
+    }
+
+    private record CachedItemMeta(SeckillItem item, SeckillActivity activity, long expiresAtNanos) {
     }
 
     private void rollbackAfterPublishFailure(SeckillMessage message) {

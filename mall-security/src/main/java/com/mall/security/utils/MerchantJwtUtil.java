@@ -1,6 +1,8 @@
 package com.mall.security.utils;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
+import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,6 +28,7 @@ public class MerchantJwtUtil {
     private static final int MIN_SECRET_BYTES = 32;
 
     private final SecretKey key;
+    private final JwtParser parser;
     private final long accessExpireMs;
 
     public MerchantJwtUtil(@Value("${mall.merchant.jwt-secret}") String secret,
@@ -37,6 +40,7 @@ public class MerchantJwtUtil {
                             + " bytes for HMAC-SHA256; set the MERCHANT_JWT_SECRET environment variable");
         }
         this.key = Keys.hmacShaKeyFor(raw);
+        this.parser = Jwts.parser().verifyWith(this.key).build();
         this.accessExpireMs = accessExpireMs;
     }
 
@@ -53,19 +57,23 @@ public class MerchantJwtUtil {
 
     /** 签名错误或已过期均返回 false。 */
     public boolean validate(String token) {
+        return parseOrNull(token) != null;
+    }
+
+    /** 解析并校验一次 Token，无效/过期/非法参数返回 null。 */
+    public Claims parseOrNull(String token) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
         try {
-            parse(token);
-            return true;
-        } catch (Exception exception) {
-            return false;
+            return parse(token);
+        } catch (JwtException | IllegalArgumentException exception) {
+            return null;
         }
     }
 
     public Claims parse(String token) {
-        return Jwts.parser()
-                .verifyWith(key)
-                .build()
-                .parseSignedClaims(token)
+        return parser.parseSignedClaims(token)
                 .getPayload();
     }
 }

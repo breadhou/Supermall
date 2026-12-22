@@ -18,6 +18,7 @@ import com.mall.module.order.mapper.OrderMapper;
 import com.mall.security.utils.MerchantContext;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -60,7 +61,20 @@ public class MerchantOrderServiceImpl implements MerchantOrderService {
             itemsByOrder.computeIfAbsent(item.getOrderId(), key -> new ArrayList<>()).add(item);
         }
         for (MerchantOrderVO record : records) {
-            record.setItems(itemsByOrder.getOrDefault(record.getOrderId(), List.of()));
+            List<MerchantOrderItemVO> items = itemsByOrder.getOrDefault(record.getOrderId(), List.of());
+            record.setItems(items);
+            if (!items.isEmpty()) {
+                BigDecimal storeAmount = BigDecimal.ZERO;
+                for (MerchantOrderItemVO item : items) {
+                    if (item.getPrice() != null && item.getQuantity() != null) {
+                        storeAmount = storeAmount.add(
+                                item.getPrice().multiply(BigDecimal.valueOf(item.getQuantity())));
+                    }
+                }
+                record.setStoreAmount(storeAmount);
+            } else if (record.getStoreAmount() == null) {
+                record.setStoreAmount(BigDecimal.ZERO);
+            }
         }
         return result;
     }

@@ -1,8 +1,11 @@
 package com.mall.module.product.service.impl;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.product.entity.dto.ProductPageDTO;
 import com.mall.module.product.entity.po.Product;
 import com.mall.module.product.entity.po.ProductSku;
@@ -18,16 +21,23 @@ import org.springframework.stereotype.Service;
 import java.util.List;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
 public class ProductServiceImpl implements ProductService {
+
+    private static final String NULL_SENTINEL = "__NULL__";
+    private static final long NULL_CACHE_TTL_SECONDS = 30L;
 
     @Autowired
     ProductMapper productMapper;
 
     @Autowired
     ProductSkuMapper skuMapper;
+
+    @Autowired(required = false)
+    private RedisService redisService;
 
     @Override
     public Page<ProductVO> listProducts(ProductPageDTO dto) {
@@ -57,8 +67,31 @@ public class ProductServiceImpl implements ProductService {
 
     @Override
     public ProductVO showDetail(Long id) {
+        String key = String.valueOf(id);
+        if (redisService != null) {
+            try {
+                String cached = redisService.get(ProductKey.detail.getPrefix() + key);
+                if (cached != null) {
+                    if (NULL_SENTINEL.equals(cached)) {
+                        return null;
+                    }
+                    return JSONUtil.toBean(cached, ProductVO.class);
+                }
+            } catch (RuntimeException ignored) {
+                // Fail open when Redis is unavailable.
+            }
+        }
+
         Product product = productMapper.selectById(id);
         if (product == null) {
+            if (redisService != null) {
+                try {
+                    redisService.set(ProductKey.detail, key, NULL_SENTINEL,
+                            NULL_CACHE_TTL_SECONDS, TimeUnit.SECONDS);
+                } catch (RuntimeException ignored) {
+                    // Fail open when Redis is unavailable.
+                }
+            }
             return null;
         }
 
@@ -80,6 +113,14 @@ public class ProductServiceImpl implements ProductService {
         vo.setMainImage(skus.isEmpty() ? null : skus.get(0).getImage());
         vo.setTotalStock(skus.stream().mapToInt(ProductSku::getStock).sum());
         vo.setSkus(skuVOList);
+
+        if (redisService != null) {
+            try {
+                redisService.set(ProductKey.detail, key, vo);
+            } catch (RuntimeException ignored) {
+                // Fail open when Redis is unavailable.
+            }
+        }
         return vo;
     }
 }

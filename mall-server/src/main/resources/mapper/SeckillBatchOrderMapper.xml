@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.mall.module.seckill.mapper.SeckillBatchOrderMapper">
+
+    <insert id="insertOrdersBatch">
+        INSERT INTO `order` (id, order_no, user_id, address_id, total_amount, status)
+        VALUES
+        <foreach collection="orders" item="order" separator=",">
+            (#{order.id}, #{order.orderNo}, #{order.userId}, #{order.addressId}, #{order.totalAmount}, #{order.status})
+        </foreach>
+    </insert>
+
+    <insert id="insertOrderItemsBatch">
+        INSERT INTO order_item (id, order_id, sku_id, price, quantity)
+        VALUES
+        <foreach collection="items" item="item" separator=",">
+            (#{item.id}, #{item.orderId}, #{item.skuId}, #{item.price}, #{item.quantity})
+        </foreach>
+    </insert>
+
+    <insert id="insertSeckillOrdersBatch">
+        INSERT INTO seckill_order (id, user_id, seckill_item_id, order_id)
+        VALUES
+        <foreach collection="seckillOrders" item="seckillOrder" separator=",">
+            (#{seckillOrder.id}, #{seckillOrder.userId}, #{seckillOrder.seckillItemId}, #{seckillOrder.orderId})
+        </foreach>
+    </insert>
+
+</mapper>

@@ -1,6 +1,7 @@
 package com.mall.module.seckill.mq;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.mall.infra.redis.RedisLock;
 import com.mall.module.seckill.entity.po.SeckillOrder;
 import com.mall.module.seckill.mapper.SeckillOrderMapper;
 import com.mall.module.seckill.monitor.SeckillMetrics;
@@ -14,6 +15,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Repairs reservations left behind by a publisher timeout, Redis outage or a
@@ -23,6 +25,9 @@ import java.util.Set;
 @Slf4j
 @Component
 public class SeckillCompensationTask {
+
+    private static final String COMPENSATION_LOCK_PREFIX = "mall:lock:seckill:comp:";
+    private static final long COMPENSATION_LOCK_TTL_SECONDS = 30L;
 
     @Autowired
     private SeckillRedisStateService redisStateService;
@@ -35,6 +40,9 @@ public class SeckillCompensationTask {
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    private RedisLock redisLock;
 
     @Autowired(required = false)
     private SeckillMetrics metrics;
@@ -64,9 +72,27 @@ public class SeckillCompensationTask {
             }
 
             pendingCount += redisStateService.pendingCount(itemId);
-            Set<String> messageIds = redisStateService.pendingMessageIds(itemId, cutoff);
-            for (String messageId : messageIds) {
-                repairOne(itemId, messageId, now);
+            String lockKey = COMPENSATION_LOCK_PREFIX + itemId;
+            String lockValue = null;
+            if (redisLock != null) {
+                lockValue = redisLock.lock(lockKey, COMPENSATION_LOCK_TTL_SECONDS, TimeUnit.SECONDS);
+                if (lockValue == null) {
+                    continue;
+                }
+            }
+            try {
+                Set<String> messageIds = redisStateService.pendingMessageIds(itemId, cutoff);
+                for (String messageId : messageIds) {
+                    repairOne(itemId, messageId, now);
+                }
+            } finally {
+                if (redisLock != null && lockValue != null) {
+                    try {
+                        redisLock.unlock(lockKey, lockValue);
+                    } catch (RuntimeException exception) {
+                        log.warn("Unable to release seckill compensation lock, itemId={}", itemId, exception);
+                    }
+                }
             }
         }
         if (metrics != null) {
@@ -78,6 +104,7 @@ public class SeckillCompensationTask {
         SeckillRedisStateService.PendingEntry pending =
                 redisStateService.getPending(itemId, messageId);
         if (pending == null) {
+            redisStateService.removePendingIndex(itemId, messageId);
             return;
         }
 
@@ -93,7 +120,10 @@ public class SeckillCompensationTask {
 
     private void repairLocked(Long itemId, String messageId, long now) {
         SeckillRedisStateService.PendingEntry pending = redisStateService.getPending(itemId, messageId);
-        if (pending == null) return;
+        if (pending == null) {
+            redisStateService.removePendingIndex(itemId, messageId);
+            return;
+        }
 
         SeckillMessage message = new SeckillMessage()
                 .setUserId(pending.userId())
@@ -115,8 +145,9 @@ public class SeckillCompensationTask {
         }
 
         boolean processing = "PROCESSING".equals(pending.state());
-        boolean processingExpired = pending.processingAt() != null
-                && pending.processingAt() <= now - processingTimeoutMs;
+        Long processingTimestamp = pending.processingAt() != null ? pending.processingAt() : pending.createdAt();
+        boolean processingExpired = processingTimestamp != null
+                && processingTimestamp <= now - processingTimeoutMs;
         if (processing && !processingExpired) {
             return;
         }

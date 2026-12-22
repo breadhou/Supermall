@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -23,12 +24,21 @@ public class SeckillMetrics {
     private final AtomicLong pendingMessages = new AtomicLong();
     private final Counter ordersCommitted;
     private final Map<OrderTransactionOutcome, Timer> orderTransactions = new EnumMap<>(OrderTransactionOutcome.class);
+    private final Map<String, Counter> entryCounters = new ConcurrentHashMap<>();
+    private final Map<String, Counter> compensationCounters = new ConcurrentHashMap<>();
     private final Timer stockUpdate;
     private final Timer postUpdateToCommit;
     private final Timer deliveryDelay;
     private final Timer updateToBeforeCommit;
     private final Timer commitCallbacks;
     private final Timer lockRelease;
+    private final Timer luaTimer;
+    private final Counter publishAckCounter;
+    private final Counter publishFailedCounter;
+    private final Timer publishConfirmTimer;
+    private final Counter consumerSuccessCounter;
+    private final Counter consumerFailedCounter;
+    private final Timer consumerTransactionTimer;
 
     public SeckillMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -47,12 +57,27 @@ public class SeckillMetrics {
         commitCallbacks = orderTimer("mall.seckill.stock.commit_callbacks").register(registry);
         lockRelease = orderTimer("mall.seckill.lock.release").register(registry);
         deliveryDelay = orderTimer("mall.seckill.message.delivery.delay").register(registry);
+        luaTimer = Timer.builder("mall.seckill.lua").register(registry);
+        publishAckCounter = Counter.builder("mall.seckill.publisher.confirmations")
+                .tag("result", "ack")
+                .register(registry);
+        publishFailedCounter = Counter.builder("mall.seckill.publisher.confirmations")
+                .tag("result", "failed")
+                .register(registry);
+        publishConfirmTimer = Timer.builder("mall.seckill.publisher.confirm").register(registry);
+        consumerSuccessCounter = Counter.builder("mall.seckill.consumer.messages")
+                .tag("result", "success")
+                .register(registry);
+        consumerFailedCounter = Counter.builder("mall.seckill.consumer.messages")
+                .tag("result", "failed")
+                .register(registry);
+        consumerTransactionTimer = Timer.builder("mall.seckill.consumer.transaction").register(registry);
     }
 
     public void recordEntry(String outcome) {
-        Counter.builder("mall.seckill.entry.requests")
-                .tag("outcome", outcome)
-                .register(registry)
+        entryCounters.computeIfAbsent(outcome, key -> Counter.builder("mall.seckill.entry.requests")
+                .tag("outcome", key)
+                .register(registry))
                 .increment();
     }
 
@@ -96,35 +121,23 @@ public class SeckillMetrics {
     }
 
     public void recordLua(long elapsedNanos) {
-        Timer.builder("mall.seckill.lua")
-                .register(registry)
-                .record(elapsedNanos, TimeUnit.NANOSECONDS);
+        luaTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
     }
 
     public void recordPublish(boolean confirmed, long elapsedNanos) {
-        Counter.builder("mall.seckill.publisher.confirmations")
-                .tag("result", confirmed ? "ack" : "failed")
-                .register(registry)
-                .increment();
-        Timer.builder("mall.seckill.publisher.confirm")
-                .register(registry)
-                .record(elapsedNanos, TimeUnit.NANOSECONDS);
+        (confirmed ? publishAckCounter : publishFailedCounter).increment();
+        publishConfirmTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
     }
 
     public void recordConsumer(boolean success, long elapsedNanos) {
-        Counter.builder("mall.seckill.consumer.messages")
-                .tag("result", success ? "success" : "failed")
-                .register(registry)
-                .increment();
-        Timer.builder("mall.seckill.consumer.transaction")
-                .register(registry)
-                .record(elapsedNanos, TimeUnit.NANOSECONDS);
+        (success ? consumerSuccessCounter : consumerFailedCounter).increment();
+        consumerTransactionTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
     }
 
     public void recordCompensation(String outcome) {
-        Counter.builder("mall.seckill.compensation")
-                .tag("outcome", outcome)
-                .register(registry)
+        compensationCounters.computeIfAbsent(outcome, key -> Counter.builder("mall.seckill.compensation")
+                .tag("outcome", key)
+                .register(registry))
                 .increment();
     }
 

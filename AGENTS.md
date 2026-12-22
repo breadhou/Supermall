@@ -220,16 +220,16 @@ supermall/
 | 阶段八 | 支付物流 | payment_record、logistics | 已完成，真实集成验证 2026-09-18 通过（发货/送达无 HTTP 出口，待阶段九） |
 | 阶段九 | 商家后台 | merchant、admin_user | 已完成（9.1 商家端 + 9.2 管理后台，均通过真实环境验证） |
 
-## 测试报告基线（2026-11-15）
+## 测试报告基线（2026-12-22）
 
-在 `07b4795` 基础上加入商家商品列表、秒杀补偿并发修复、库存分桶和入口限流后，使用 JDK 22 运行完整 Maven 测试，退出 0、`BUILD SUCCESS`。本次 Surefire 报告合计 **269 个测试，40 个测试类，0 失败 / 0 错误 / 0 跳过**。另运行显式的秒杀 MySQL/Redis 集成测试。
+在并发性能优化（基础设施/认证热路径、秒杀批量消费与管道化/批量锁、核心电商防死锁原子扣库存/读缓存/复合索引）后，使用 JDK 22 运行完整 `mvn clean test` 与 `mvn package -DskipTests`，退出 0、`BUILD SUCCESS`。本次 Surefire 报告合计 **345 个测试，44 个测试类，0 失败 / 0 错误 / 0 跳过**。
 
 | 模块 | 测试数 | 测试类 |
 |------|--------|--------|
-| mall-common | 10 | 1 |
-| mall-security | 16 | 3 |
-| mall-infra | 6 | 2 |
-| mall-server | 237 | 34 |
+| mall-common | 11 | 2 |
+| mall-security | 22 | 3 |
+| mall-infra | 17 | 3 |
+| mall-server | 295 | 36 |
 
 执行方式（本机 `mvn` 不在 PATH）：
 
@@ -263,7 +263,7 @@ supermall/
 
 ## 数据库
 
-执行 `mall-server/src/main/resources/db/init.sql` 初始化全部 **20 张表**。老库部署前执行 [库存桶迁移](mall-server/src/main/resources/db/migration/2026-11-15-seckill-stock-bucket.sql)。`application.yml` 含本地 datasource、Redis 与 RabbitMQ 连接属性；不要在项目文档写入凭据。运行时用 Spring 环境变量覆盖本地值，例如 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`、`SPRING_DATA_REDIS_HOST`、`SPRING_DATA_REDIS_PORT`、`SPRING_RABBITMQ_HOST`、`SPRING_RABBITMQ_PORT`、`SPRING_RABBITMQ_USERNAME`、`SPRING_RABBITMQ_PASSWORD`。这不替代本项目必须设置的 `MERCHANT_JWT_SECRET`、`MALL_WORKER_ID`、`MALL_DATACENTER_ID`。
+执行 `mall-server/src/main/resources/db/init.sql` 初始化全部 **20 张表**。老库部署前按需执行 [库存桶迁移](mall-server/src/main/resources/db/migration/2026-11-15-seckill-stock-bucket.sql)、[复合索引迁移](mall-server/src/main/resources/db/migration/2026-12-22-concurrency-indexes.sql)及[分桶上限扩展](mall-server/src/main/resources/db/migration/2026-12-22-seckill-bucket-expand.sql)。`application.yml` 含本地 datasource、Redis 与 RabbitMQ 连接属性；不要在项目文档写入凭据。运行时用 Spring 环境变量覆盖本地值，例如 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`、`SPRING_DATA_REDIS_HOST`、`SPRING_DATA_REDIS_PORT`、`SPRING_RABBITMQ_HOST`、`SPRING_RABBITMQ_PORT`、`SPRING_RABBITMQ_USERNAME`、`SPRING_RABBITMQ_PASSWORD`。这不替代本项目必须设置的 `MERCHANT_JWT_SECRET`、`MALL_WORKER_ID`、`MALL_DATACENTER_ID`。
 
 > 若数据库早于 `init.sql` 的索引变更建立，`user_coupon`、`payment_record`、`logistics`、`refund` 上的唯一索引会缺失。`CouponServiceImpl.receiveCoupon` 中依赖 `DataIntegrityViolationException` 的并发幂等分支会失效；`refund` 的 `uk_refund_order` 缺失则**退款幂等静默失效**——Agent 的一次重试就是一笔重复退款，而所有测试都 mock 了 `RefundMapper`，CI 永远发现不了。核对：
 > `SELECT table_name, index_name, non_unique FROM information_schema.statistics WHERE table_schema='mall' AND table_name IN ('user_coupon','payment_record','logistics','refund');`
@@ -310,6 +310,7 @@ MyBatis-Plus 配置了逻辑删除字段 `deleted`（`0`=未删除，`1`=已删�
 - [x] **优化异步下单热点库存行**：新商品可显式启用四桶。本机双 API 和独立消费者两次通过单商品 300 req/s 五分钟测试，320 档因持续积压和排空超时未通过。当前容量上限取 300 req/s，见[容量复测](docs/seckill-stock-throughput-20261115.md#当前容量上限)。
 - [x] **验证稳定档和多实例能力**：单实例 20/40 req/s 与两台 API、独立消费者的 40/80 req/s 档通过五分钟验证。160 req/s 在本机拓扑触发积压和取消，最终订单和库存保持一致。真实中间件集群验证继续保留在阶段六待办。
 - [x] **补充入口保护验证**：有效下单、售罄和限流已分别实测。两台 API 共用每商品 80 req/s 的 Redis 阈值，以约 160 req/s 发压时返回 24,111 次 HTTP 429，接收的 24,000 单全部落库。限流默认关闭。
+- [x] **全栈并发优化与批量消费探测（2026-12-22）**：落地消费端批量聚合提交（`batch-size=32`）、批量咨询锁与管道化 Redis、认证/异常/日志热路径优化及复合索引；单 API + 独立消费端完成 25–60 秒六轮探测（无桶单行 1,001 TPS、4 桶 1,500 档零积压、2,200 档窗口 2,209 TPS / 峰值 2,985 TPS，累计 231,488 单强一致）。300 秒正式长稳档待放宽用户准备上限后验收，详见[2026-12-22 报告](docs/seckill-concurrency-optimization-20261222.md)。
 
 ---
 

@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -45,5 +47,26 @@ class MerchantJwtUtilTest {
     @Test
     void constructor_shouldRejectTooShortSecret() {
         assertThrows(IllegalStateException.class, () -> new MerchantJwtUtil("too-short", 1000L));
+    }
+
+    @Test
+    void parseOrNull_shouldReturnClaimsForValidToken() {
+        String token = merchantJwtUtil.generateToken(2002L, 6002L, "SUPER_ADMIN");
+
+        Claims claims = merchantJwtUtil.parseOrNull(token);
+        assertNotNull(claims);
+        assertEquals("2002", claims.getSubject());
+        assertEquals(6002L, claims.get("merchantId", Long.class));
+        assertEquals("SUPER_ADMIN", claims.get("role", String.class));
+    }
+
+    @Test
+    void parseOrNull_shouldReturnNullForInvalidTokens() {
+        String cEndToken = JwtUtil.generateAccessToken(1001L);
+
+        assertNull(merchantJwtUtil.parseOrNull(null));
+        assertNull(merchantJwtUtil.parseOrNull(""));
+        assertNull(merchantJwtUtil.parseOrNull("not-a-token"));
+        assertNull(merchantJwtUtil.parseOrNull(cEndToken));
     }
 }

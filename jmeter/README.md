@@ -3,7 +3,8 @@
 > 当前统计和验收口径、公开项目对照及历史结果重读见
 > [秒杀压测口径与对照](../docs/seckill-benchmark-methodology.md)。历史记录保留当时的原判定；
 > 接口总吞吐、排队接收量和最终订单提交量分别报告，不能互相替代。
-> 2026-11-14 实测发现订单结果与库存不一致，详情见[原始报告](../docs/seckill-benchmark-20261114.md)和[修复与复测报告](../docs/seckill-benchmark-followup-20261114.md)。
+> 2026-11-14 实测发现订单结果与库存不一致，详情见[原始报告](../docs/seckill-benchmark-20261114.md)和[修复与复测报告](../docs/seckill-benchmark-followup-20261114.md)；
+> 2026-12-22 批量消费、批量锁与全栈并发优化后的六轮实机探测（单行 1,000 / 4 桶 1,500–2,200 req/s）见[2026-12-22 并发优化与压测报告](../docs/seckill-concurrency-optimization-20261222.md)。
 
 这组文件针对当前接口链路：
 

@@ -1,6 +1,10 @@
 package com.mall.module.product.service.impl;
 
+import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.product.entity.po.Category;
 import com.mall.module.product.entity.vo.CategoryVO;
 import com.mall.module.product.mapper.CategoryMapper;
@@ -16,11 +20,27 @@ import java.util.stream.Collectors;
 @Service
 public class CategoryServiceImpl implements CategoryService {
 
+    private static final String TREE_CACHE_KEY = "all";
+
     @Autowired
     private CategoryMapper categoryMapper;
 
+    @Autowired(required = false)
+    private RedisService redisService;
+
     @Override
     public List<CategoryVO> getCategories() {
+        if (redisService != null) {
+            try {
+                String cached = redisService.get(ProductKey.categoryTree.getPrefix() + TREE_CACHE_KEY);
+                if (StrUtil.isNotBlank(cached)) {
+                    return JSONUtil.toList(cached, CategoryVO.class);
+                }
+            } catch (RuntimeException ignored) {
+                // Fail open when Redis is unavailable.
+            }
+        }
+
         // 1. 一次查出全表，按 sort 升序
         List<Category> all = categoryMapper.selectList(
                 new LambdaQueryWrapper<Category>().orderByAsc(Category::getSort)
@@ -31,7 +51,16 @@ public class CategoryServiceImpl implements CategoryService {
                 .collect(Collectors.groupingBy(Category::getParentId));
 
         // 3. 从顶级（parentId=0）开始递归
-        return buildTree(0L, childrenMap);
+        List<CategoryVO> tree = buildTree(0L, childrenMap);
+
+        if (redisService != null) {
+            try {
+                redisService.set(ProductKey.categoryTree, TREE_CACHE_KEY, tree);
+            } catch (RuntimeException ignored) {
+                // Fail open when Redis is unavailable.
+            }
+        }
+        return tree;
     }
 
     /**

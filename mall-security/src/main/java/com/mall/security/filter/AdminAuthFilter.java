@@ -28,6 +28,8 @@ import java.util.List;
 public class AdminAuthFilter extends OncePerRequestFilter {
 
     private static final String SUPER_ADMIN = "SUPER_ADMIN";
+    private static final List<SimpleGrantedAuthority> SUPER_ADMIN_AUTHORITIES =
+            List.of(new SimpleGrantedAuthority("ROLE_SUPER_ADMIN"));
 
     private final MerchantJwtUtil merchantJwtUtil;
 
@@ -42,14 +44,12 @@ public class AdminAuthFilter extends OncePerRequestFilter {
         String header = request.getHeader("Authorization");
         if (header != null && header.startsWith("Bearer ")) {
             String token = header.substring(7);
-            if (merchantJwtUtil.validate(token)) {
-                Claims claims = merchantJwtUtil.parse(token);
-                if (SUPER_ADMIN.equals(claims.get("role", String.class))) {
-                    Long adminUserId = Long.valueOf(claims.getSubject());
-                    UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
-                            adminUserId, null, List.of(new SimpleGrantedAuthority("ROLE_SUPER_ADMIN")));
-                    SecurityContextHolder.getContext().setAuthentication(auth);
-                }
+            Claims claims = merchantJwtUtil.parseOrNull(token);
+            if (claims != null && SUPER_ADMIN.equals(claims.get("role", String.class))) {
+                Long adminUserId = Long.valueOf(claims.getSubject());
+                UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
+                        adminUserId, null, SUPER_ADMIN_AUTHORITIES);
+                SecurityContextHolder.getContext().setAuthentication(auth);
             }
         }
 

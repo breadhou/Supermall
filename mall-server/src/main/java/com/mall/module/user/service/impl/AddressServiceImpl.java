@@ -1,10 +1,10 @@
 package com.mall.module.user.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
-import com.mall.infra.redis.RedisService;
 import com.mall.module.user.entity.dto.AddressDTO;
 import com.mall.module.user.entity.po.Address;
 import com.mall.module.user.entity.vo.AddressVO;
@@ -14,6 +14,7 @@ import com.mall.security.utils.UserContext;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -22,9 +23,6 @@ public class AddressServiceImpl implements AddressService {
 
     @Autowired
     private AddressMapper addressMapper;
-
-    @Autowired
-    private RedisService redisService;
 
     @Override
     public List<AddressVO> listAddresses() {
@@ -45,6 +43,7 @@ public class AddressServiceImpl implements AddressService {
     }
 
     @Override
+    @Transactional
     public AddressVO addAddress(AddressDTO dto) {
         Long userId = UserContext.getUserId();
 
@@ -65,6 +64,7 @@ public class AddressServiceImpl implements AddressService {
     }
 
     @Override
+    @Transactional
     public AddressVO updateAddress(Long id, AddressDTO dto) {
         Long userId = UserContext.getUserId();
 
@@ -107,13 +107,9 @@ public class AddressServiceImpl implements AddressService {
 
     /** 取消该用户的所有默认地址 */
     private void clearDefaultAddress(Long userId) {
-        LambdaQueryWrapper<Address> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(Address::getUserId, userId);
-        wrapper.eq(Address::getIsDefault, 1);
-        List<Address> defaults = addressMapper.selectList(wrapper);
-        for (Address a : defaults) {
-            a.setIsDefault(0);
-            addressMapper.updateById(a);
-        }
+        addressMapper.update(null, new UpdateWrapper<Address>()
+                .eq("user_id", userId)
+                .eq("is_default", 1)
+                .set("is_default", 0));
     }
 }

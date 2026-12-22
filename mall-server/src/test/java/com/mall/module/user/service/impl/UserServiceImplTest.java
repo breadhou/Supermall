@@ -21,6 +21,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -158,6 +159,36 @@ class UserServiceImplTest {
 
         assertEquals(ResultStatus.MOBILE_ERROR, ex.getStatus());
         verify(userMapper, never()).insert(any(User.class));
+    }
+
+    @Test
+    void register_shouldTranslateDuplicateKeyOnConcurrentUsernameCollision() {
+        when(userMapper.selectCount(any(LambdaQueryWrapper.class)))
+                .thenReturn(0L, 0L, 1L);
+        when(passwordEncoder.encode("123456")).thenReturn("$2a$10$encryptedPassword");
+        snowflakeIdUtilMock.when(SnowflakeIdUtil::nextId).thenReturn(1000001L);
+        when(userMapper.insert(any(User.class)))
+                .thenThrow(new DuplicateKeyException("uk_username"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> userService.register(validRegisterDto));
+
+        assertEquals(ResultStatus.DATA_ALREADY_EXIST, ex.getStatus());
+    }
+
+    @Test
+    void register_shouldTranslateDuplicateKeyOnConcurrentPhoneCollision() {
+        when(userMapper.selectCount(any(LambdaQueryWrapper.class)))
+                .thenReturn(0L, 0L, 0L, 1L);
+        when(passwordEncoder.encode("123456")).thenReturn("$2a$10$encryptedPassword");
+        snowflakeIdUtilMock.when(SnowflakeIdUtil::nextId).thenReturn(1000001L);
+        when(userMapper.insert(any(User.class)))
+                .thenThrow(new DuplicateKeyException("uk_phone"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> userService.register(validRegisterDto));
+
+        assertEquals(ResultStatus.MOBILE_ERROR, ex.getStatus());
     }
 
     // ==================== 登录：用户名不存在 ====================

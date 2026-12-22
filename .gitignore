@@ -51,3 +51,5 @@ jmeter/results/
 # jmeter/runs/ 含真实 JWT（token-paths.csv）和明文密码（*-users.csv），整体排除
 jmeter/runs/
 /jmeter.log
+__pycache__/
+*.pyc

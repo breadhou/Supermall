@@ -1,5 +1,6 @@
 package com.mall.module.seckill.mq;
 
+import com.mall.infra.redis.RedisLock;
 import com.mall.module.seckill.entity.po.SeckillOrder;
 import com.mall.module.seckill.mapper.SeckillOrderMapper;
 import com.mall.module.seckill.monitor.SeckillMetrics;
@@ -139,5 +140,65 @@ class SeckillCompensationTaskTest {
         // -1 means the stock key is gone, so the reservation could not be
         // returned.  Silence here hides a real oversell risk from monitoring.
         verify(metrics).recordCompensation("rollback_stock_missing");
+    }
+
+    @Test
+    void repairPendingMessages_shouldRemoveZombiePendingIndexWhenPendingEntryMissing() {
+        when(redisStateService.registeredItems()).thenReturn(Set.of(String.valueOf(ITEM_ID)));
+        when(redisStateService.pendingCount(ITEM_ID)).thenReturn(1L);
+        when(redisStateService.pendingMessageIds(eq(ITEM_ID), anyLong())).thenReturn(Set.of(MESSAGE_ID));
+        when(redisStateService.getPending(ITEM_ID, MESSAGE_ID)).thenReturn(null);
+
+        task.repairPendingMessages();
+
+        verify(redisStateService).removePendingIndex(ITEM_ID, MESSAGE_ID);
+        verify(seckillOrderMapper, never()).selectOne(any());
+        verify(redisStateService, never()).rollback(any(), anyBoolean(), anyLong());
+    }
+
+    @Test
+    void repairPendingMessages_shouldFallbackToCreatedAtWhenProcessingTimestampIsMissing() {
+        long staleCreatedAt = System.currentTimeMillis() - 600_000L;
+        when(redisStateService.registeredItems()).thenReturn(Set.of(String.valueOf(ITEM_ID)));
+        when(redisStateService.pendingCount(ITEM_ID)).thenReturn(1L);
+        when(redisStateService.pendingMessageIds(eq(ITEM_ID), anyLong())).thenReturn(Set.of(MESSAGE_ID));
+        when(redisStateService.getPending(ITEM_ID, MESSAGE_ID)).thenReturn(
+                new SeckillRedisStateService.PendingEntry(
+                        "PROCESSING", USER_ID, 1, staleCreatedAt, MESSAGE_ID, null));
+        when(seckillOrderMapper.selectOne(any())).thenReturn(null);
+        when(redisStateService.rollback(any(), eq(true), anyLong())).thenReturn(1L);
+
+        task.repairPendingMessages();
+
+        verify(redisStateService).rollback(any(), eq(true), eq(3600L));
+    }
+
+    @Test
+    void repairPendingMessages_shouldSkipItemWhenDistributedLockIsHeldByAnotherInstance() {
+        RedisLock redisLock = mock(RedisLock.class);
+        ReflectionTestUtils.setField(task, "redisLock", redisLock);
+        when(redisStateService.registeredItems()).thenReturn(Set.of(String.valueOf(ITEM_ID)));
+        when(redisStateService.pendingCount(ITEM_ID)).thenReturn(1L);
+        when(redisLock.lock(eq("mall:lock:seckill:comp:" + ITEM_ID), anyLong(), any())).thenReturn(null);
+
+        task.repairPendingMessages();
+
+        verify(redisStateService, never()).pendingMessageIds(anyLong(), anyLong());
+        verify(redisLock, never()).unlock(any(), any());
+    }
+
+    @Test
+    void repairPendingMessages_shouldUnlockItemAfterRepairingWhenDistributedLockIsAcquired() {
+        RedisLock redisLock = mock(RedisLock.class);
+        ReflectionTestUtils.setField(task, "redisLock", redisLock);
+        givenPendingEntry("PENDING", null);
+        when(redisLock.lock(eq("mall:lock:seckill:comp:" + ITEM_ID), anyLong(), any())).thenReturn("tok-1");
+        when(seckillOrderMapper.selectOne(any())).thenReturn(null);
+        when(redisStateService.rollback(any(), eq(true), anyLong())).thenReturn(1L);
+
+        task.repairPendingMessages();
+
+        verify(redisStateService).rollback(any(), eq(true), eq(3600L));
+        verify(redisLock).unlock("mall:lock:seckill:comp:" + ITEM_ID, "tok-1");
     }
 }

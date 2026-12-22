@@ -1,6 +1,9 @@
 package com.mall.module.product.service.impl;
 
+import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.product.entity.po.Category;
 import com.mall.module.product.entity.vo.CategoryVO;
 import com.mall.module.product.mapper.CategoryMapper;
@@ -15,6 +18,9 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -22,6 +28,9 @@ class CategoryServiceImplTest {
 
     @Mock
     private CategoryMapper categoryMapper;
+
+    @Mock
+    private RedisService redisService;
 
     @InjectMocks
     private CategoryServiceImpl categoryService;
@@ -189,6 +198,51 @@ class CategoryServiceImplTest {
         assertEquals(1, vo.getLevel());
         assertEquals(5, vo.getSort());
         assertNotNull(vo.getChildren());
+    }
+
+    // ==================== Redis 缓存与降级 ====================
+
+    @Test
+    void getCategoryTree_shouldReturnCachedTree_withoutHittingDatabase() {
+        CategoryVO child = new CategoryVO();
+        child.setId(2L);
+        child.setName("手机");
+        child.setLevel(2);
+        child.setSort(1);
+        child.setChildren(Collections.emptyList());
+
+        CategoryVO root = new CategoryVO();
+        root.setId(1L);
+        root.setName("电子产品");
+        root.setLevel(1);
+        root.setSort(1);
+        root.setChildren(List.of(child));
+
+        when(redisService.get(ProductKey.categoryTree.getPrefix() + "all"))
+                .thenReturn(JSONUtil.toJsonStr(List.of(root)));
+
+        List<CategoryVO> tree = categoryService.getCategories();
+
+        assertEquals(1, tree.size());
+        assertEquals("电子产品", tree.get(0).getName());
+        assertEquals(1, tree.get(0).getChildren().size());
+        assertEquals("手机", tree.get(0).getChildren().get(0).getName());
+        verify(categoryMapper, never()).selectList(any(LambdaQueryWrapper.class));
+    }
+
+    @Test
+    void getCategoryTree_shouldFailOpen_whenRedisThrows() {
+        Category cat = buildCategory(1L, "电子产品", 0L, 1, 1);
+        when(redisService.get(ProductKey.categoryTree.getPrefix() + "all"))
+                .thenThrow(new RuntimeException("redis down"));
+        when(categoryMapper.selectList(any(LambdaQueryWrapper.class)))
+                .thenReturn(List.of(cat));
+
+        List<CategoryVO> tree = categoryService.getCategories();
+
+        assertEquals(1, tree.size());
+        assertEquals("电子产品", tree.get(0).getName());
+        verify(redisService).set(eq(ProductKey.categoryTree), eq("all"), any());
     }
 
     // ==================== 辅助方法 ====================

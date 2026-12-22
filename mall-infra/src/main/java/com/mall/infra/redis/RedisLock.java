@@ -32,6 +32,9 @@ public class RedisLock {
             "    return 0 " +
             "end";
 
+    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT =
+            new DefaultRedisScript<>(UNLOCK_LUA, Long.class);
+
     /**
      * 加锁，返回锁标识（解锁时需要传入相同标识）。
      * @param key      锁的 key
@@ -50,7 +53,9 @@ public class RedisLock {
      * 解锁。仅当 value 匹配时才删除 key。
      */
     public void unlock(String key, String value) {
-        DefaultRedisScript<Long> script = new DefaultRedisScript<>(UNLOCK_LUA, Long.class);
-        Long result = stringRedisTemplate.execute(script, Collections.singletonList(key), value);
+        if (key == null || value == null) {
+            return;
+        }
+        stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(key), value);
     }
 }

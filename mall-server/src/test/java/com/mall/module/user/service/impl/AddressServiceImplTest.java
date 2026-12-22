@@ -1,8 +1,8 @@
 package com.mall.module.user.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
-import com.mall.infra.redis.RedisService;
 import com.mall.module.user.entity.dto.AddressDTO;
 import com.mall.module.user.entity.po.Address;
 import com.mall.module.user.entity.vo.AddressVO;
@@ -19,11 +19,10 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
-import java.util.List;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -43,8 +42,6 @@ class AddressServiceImplTest {
 
     @Mock
     private AddressMapper addressMapper;
-    @Mock
-    private RedisService redisService;
 
     @InjectMocks
     private AddressServiceImpl addressService;
@@ -99,19 +96,17 @@ class AddressServiceImplTest {
 
     @Test
     void addAddress_shouldClearPreviousDefaultWhenPromotingToDefault() {
-        when(addressMapper.selectList(any())).thenReturn(List.of(existingAddress(1L, 1)));
-
         addressService.addAddress(addressDto(1));
 
-        ArgumentCaptor<Address> updated = ArgumentCaptor.forClass(Address.class);
-        verify(addressMapper).updateById(updated.capture());
-        assertEquals(Integer.valueOf(0), updated.getValue().getIsDefault());
+        verify(addressMapper).update(isNull(), any(UpdateWrapper.class));
+        verify(addressMapper, never()).selectList(any());
     }
 
     @Test
     void addAddress_shouldLeaveExistingDefaultUntouchedWhenRequestIsNotDefault() {
         addressService.addAddress(addressDto(0));
 
+        verify(addressMapper, never()).update(isNull(), any(UpdateWrapper.class));
         verify(addressMapper, never()).updateById(any(Address.class));
     }
 

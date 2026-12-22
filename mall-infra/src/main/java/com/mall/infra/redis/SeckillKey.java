@@ -50,6 +50,11 @@ public final class SeckillKey extends BasePrefix {
         return itemPrefix(itemId) + "result:" + userId;
     }
 
+    /** Cached committed orderId for zero-DB result polling (same item hash tag). */
+    public static String orderIdKey(Long itemId, Long userId) {
+        return itemPrefix(itemId) + "order:" + userId;
+    }
+
     public static String userLimitKey(Long itemId, Long userId) {
         return itemPrefix(itemId) + "limit:" + userId;
     }

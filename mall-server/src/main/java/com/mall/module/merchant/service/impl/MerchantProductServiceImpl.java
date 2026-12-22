@@ -5,6 +5,8 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.merchant.entity.dto.MerchantProductDTO;
 import com.mall.module.merchant.entity.dto.MerchantProductPageDTO;
 import com.mall.module.merchant.entity.vo.MerchantProductVO;
@@ -14,14 +16,19 @@ import com.mall.module.product.entity.po.ProductSku;
 import com.mall.module.product.mapper.ProductMapper;
 import com.mall.module.product.mapper.ProductSkuMapper;
 import com.mall.security.utils.MerchantContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -35,9 +42,16 @@ public class MerchantProductServiceImpl implements MerchantProductService {
     private final ProductMapper productMapper;
     private final ProductSkuMapper productSkuMapper;
 
+    @Autowired(required = false)
+    private RedisService redisService;
+
     public MerchantProductServiceImpl(ProductMapper productMapper, ProductSkuMapper productSkuMapper) {
         this.productMapper = productMapper;
         this.productSkuMapper = productSkuMapper;
+    }
+
+    void setRedisService(RedisService redisService) {
+        this.redisService = redisService;
     }
 
     @Override
@@ -108,7 +122,8 @@ public class MerchantProductServiceImpl implements MerchantProductService {
         }
         productMapper.updateById(product);
 
-        replaceSkus(productId, dto.getSkus());
+        Set<Long> affectedSkuIds = replaceSkus(productId, dto.getSkus());
+        evictProductCaches(productId, affectedSkuIds);
         return toVO(product);
     }
 
@@ -117,6 +132,7 @@ public class MerchantProductServiceImpl implements MerchantProductService {
         Product product = requireOwnedProduct(productId);
         product.setStatus(OFF_SHELF);
         productMapper.updateById(product);
+        evictProductCaches(productId, null);
     }
 
     /**
@@ -124,20 +140,23 @@ public class MerchantProductServiceImpl implements MerchantProductService {
      *
      * <p>更新前必须校验该 SKU 确实属于本商品——否则传入别家 SKU 的 id 就能改到别人的数据。</p>
      */
-    private void replaceSkus(Long productId, List<MerchantProductDTO.SkuDTO> skus) {
+    private Set<Long> replaceSkus(Long productId, List<MerchantProductDTO.SkuDTO> skus) {
         Set<Long> keepIds = new HashSet<>();
+        Set<Long> affectedSkuIds = new HashSet<>();
         LocalDateTime now = LocalDateTime.now();
 
         for (MerchantProductDTO.SkuDTO sku : skus) {
             if (sku.getId() == null) {
+                Long newId = SnowflakeIdUtil.nextId();
                 productSkuMapper.insert(new ProductSku()
-                        .setId(SnowflakeIdUtil.nextId())
+                        .setId(newId)
                         .setProductId(productId)
                         .setSpecs(sku.getSpecs())
                         .setPrice(sku.getPrice())
                         .setStock(sku.getStock())
                         .setImage(sku.getImage())
                         .setCreatedAt(now));
+                keepIds.add(newId);
                 continue;
             }
 
@@ -151,6 +170,7 @@ public class MerchantProductServiceImpl implements MerchantProductService {
                     .setImage(sku.getImage());
             productSkuMapper.updateById(existing);
             keepIds.add(existing.getId());
+            affectedSkuIds.add(existing.getId());
         }
 
         List<ProductSku> owned = productSkuMapper.selectList(
@@ -158,7 +178,46 @@ public class MerchantProductServiceImpl implements MerchantProductService {
         for (ProductSku sku : owned) {
             if (!keepIds.contains(sku.getId())) {
                 productSkuMapper.deleteById(sku.getId());
+                affectedSkuIds.add(sku.getId());
             }
+        }
+        return affectedSkuIds;
+    }
+
+    private void evictProductCaches(Long productId, Collection<Long> skuIds) {
+        if (redisService == null) {
+            return;
+        }
+        List<Long> skuSnapshot = skuIds == null ? List.of()
+                : skuIds.stream().filter(Objects::nonNull).distinct().toList();
+        if (productId == null && skuSnapshot.isEmpty()) {
+            return;
+        }
+
+        // Defer Redis eviction until after commit so InnoDB locks are not held
+        // across network RTTs and concurrent readers cannot cache pre-commit data.
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    doEvictProductCaches(productId, skuSnapshot);
+                }
+            });
+        } else {
+            doEvictProductCaches(productId, skuSnapshot);
+        }
+    }
+
+    private void doEvictProductCaches(Long productId, List<Long> skuSnapshot) {
+        try {
+            if (productId != null) {
+                redisService.delete(ProductKey.detail, String.valueOf(productId));
+            }
+            for (Long skuId : skuSnapshot) {
+                redisService.delete(ProductKey.sku, String.valueOf(skuId));
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort cache eviction must never break merchant updates.
         }
     }
 

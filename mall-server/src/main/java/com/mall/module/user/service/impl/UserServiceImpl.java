@@ -15,6 +15,7 @@ import com.mall.module.user.service.UserService;
 import com.mall.security.utils.JwtUtil;
 import com.mall.security.utils.UserContext;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -52,7 +53,23 @@ public class UserServiceImpl implements UserService {
                .setPhone(dto.getPhone())
                .setId(SnowflakeIdUtil.nextId());
 
-       userMapper.insert(user);
+       try {
+           userMapper.insert(user);
+       } catch (DuplicateKeyException ex) {
+           LambdaQueryWrapper<User> checkWrapper = new LambdaQueryWrapper<>();
+           checkWrapper.eq(User::getUsername, dto.getUsername());
+           if (userMapper.selectCount(checkWrapper) > 0) {
+               throw new BusinessException(ResultStatus.DATA_ALREADY_EXIST);
+           }
+           if (dto.getPhone() != null) {
+               checkWrapper.clear();
+               checkWrapper.eq(User::getPhone, dto.getPhone());
+               if (userMapper.selectCount(checkWrapper) > 0) {
+                   throw new BusinessException(ResultStatus.MOBILE_ERROR);
+               }
+           }
+           throw new BusinessException(ResultStatus.DATA_ALREADY_EXIST);
+       }
 
        String accessToken = JwtUtil.generateAccessToken(user.getId());
        String refreshToken = JwtUtil.generateRefreshToken(user.getId());

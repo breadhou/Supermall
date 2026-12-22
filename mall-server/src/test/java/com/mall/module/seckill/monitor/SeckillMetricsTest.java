@@ -11,6 +11,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SeckillMetricsTest {
@@ -89,6 +90,37 @@ class SeckillMetricsTest {
                 : "mall.seckill.stock.update").timer();
         assertTimerSample(timer);
         assertTrue(timer.getId().getTags().isEmpty());
+    }
+
+    @Test
+    void shouldCacheHotPathMetersAndPreserveNamesAndTags() {
+        SeckillMetrics metrics = new SeckillMetrics(registry);
+
+        metrics.recordEntry("waiting");
+        metrics.recordEntry("waiting");
+        metrics.recordLua(2_000_000L);
+        metrics.recordLua(3_000_000L);
+        metrics.recordPublish(true, 1_000_000L);
+        metrics.recordPublish(false, 4_000_000L);
+        metrics.recordConsumer(true, 2_000_000L);
+        metrics.recordConsumer(false, 3_000_000L);
+        metrics.recordCompensation("finalized");
+        metrics.recordCompensation("finalized");
+
+        assertEquals(2.0, registry.get("mall.seckill.entry.requests").tag("outcome", "waiting").counter().count());
+        assertEquals(2L, registry.get("mall.seckill.lua").timer().count());
+        assertEquals(5.0, registry.get("mall.seckill.lua").timer().totalTime(TimeUnit.MILLISECONDS));
+        assertEquals(1.0, registry.get("mall.seckill.publisher.confirmations").tag("result", "ack").counter().count());
+        assertEquals(1.0, registry.get("mall.seckill.publisher.confirmations").tag("result", "failed").counter().count());
+        assertEquals(2L, registry.get("mall.seckill.publisher.confirm").timer().count());
+        assertEquals(1.0, registry.get("mall.seckill.consumer.messages").tag("result", "success").counter().count());
+        assertEquals(1.0, registry.get("mall.seckill.consumer.messages").tag("result", "failed").counter().count());
+        assertEquals(2L, registry.get("mall.seckill.consumer.transaction").timer().count());
+        assertEquals(2.0, registry.get("mall.seckill.compensation").tag("outcome", "finalized").counter().count());
+        assertSame(
+                registry.get("mall.seckill.entry.requests").tag("outcome", "waiting").counter(),
+                registry.get("mall.seckill.entry.requests").tag("outcome", "waiting").counter()
+        );
     }
 
     private void assertTimerSample(Timer timer) {

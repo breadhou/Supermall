@@ -28,12 +28,6 @@ public class SecurityConfig {
         return new BCryptPasswordEncoder();
     }
 
-    // 把自定义的 JWT 过滤器声明为 Bean
-    @Bean
-    public JwtAuthFilter jwtAuthFilter() {
-        return new JwtAuthFilter();
-    }
-
     // 安全过滤器链：定义哪些路径需要认证，哪些路径放行
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
@@ -59,7 +53,8 @@ public class SecurityConfig {
 
             // 把我们的 JWT 过滤器插在 Spring Security 的默认认证过滤器之前
             // 这样 JWT 认证先执行，通过了就不会走默认的表单登录流程
-            .addFilterBefore(jwtAuthFilter(), UsernamePasswordAuthenticationFilter.class);
+            // 直接 new，不作为 Bean 暴露，避免被 Spring Boot 注册成全局 Servlet 过滤器
+            .addFilterBefore(new JwtAuthFilter(), UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
     }

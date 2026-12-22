@@ -44,6 +44,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -297,12 +298,71 @@ class SeckillServiceImplTest {
     @Test
     void pollResult_shouldReturnSuccessWithOrderId() {
         when(redisService.getValue(SeckillKey.resultKey(ITEM_ID, USER_ID), Integer.class)).thenReturn(1);
+        when(redisService.getValue(SeckillKey.orderIdKey(ITEM_ID, USER_ID), Long.class)).thenReturn(null);
         when(orderMapper.selectOne(any())).thenReturn(new SeckillOrder().setOrderId(9001L));
 
         SeckillResultVO result = seckillService.pollResult(ITEM_ID);
 
         assertEquals("SUCCESS", result.getStatus());
         assertEquals(9001L, result.getOrderId());
+        verify(redisService).setValue(SeckillKey.orderIdKey(ITEM_ID, USER_ID), 9001L, 3600L, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void pollResult_shouldUseCachedOrderIdWithoutQueryingDatabase() {
+        when(redisService.getValue(SeckillKey.resultKey(ITEM_ID, USER_ID), Integer.class)).thenReturn(1);
+        when(redisService.getValue(SeckillKey.orderIdKey(ITEM_ID, USER_ID), Long.class)).thenReturn(9002L);
+
+        SeckillResultVO result = seckillService.pollResult(ITEM_ID);
+
+        assertEquals("SUCCESS", result.getStatus());
+        assertEquals(9002L, result.getOrderId());
+        verify(orderMapper, never()).selectOne(any());
+    }
+
+    @Test
+    void pollResult_shouldFallbackToDatabaseWhenOrderIdCacheThrows() {
+        when(redisService.getValue(SeckillKey.resultKey(ITEM_ID, USER_ID), Integer.class)).thenReturn(1);
+        when(redisService.getValue(SeckillKey.orderIdKey(ITEM_ID, USER_ID), Long.class))
+                .thenThrow(new RuntimeException("redis glitch"));
+        when(orderMapper.selectOne(any())).thenReturn(new SeckillOrder().setOrderId(9001L));
+
+        SeckillResultVO result = seckillService.pollResult(ITEM_ID);
+
+        assertEquals("SUCCESS", result.getStatus());
+        assertEquals(9001L, result.getOrderId());
+    }
+
+    @Test
+    void getPath_shouldCacheItemAndActivityMetadataAndInvalidateOnPreheat() {
+        when(itemMapper.selectById(ITEM_ID)).thenReturn(seckillItem);
+        when(activityMapper.selectById(ACTIVITY_ID)).thenReturn(activity);
+        when(addressMapper.selectOne(any())).thenReturn(new Address().setId(ADDRESS_ID));
+
+        seckillService.getPath(ITEM_ID);
+        seckillService.getCountdown(ITEM_ID);
+
+        verify(itemMapper, times(1)).selectById(ITEM_ID);
+        verify(activityMapper, times(1)).selectById(ACTIVITY_ID);
+
+        seckillService.preheatStock(ITEM_ID);
+        seckillService.getCountdown(ITEM_ID);
+
+        verify(itemMapper, times(3)).selectById(ITEM_ID);
+        verify(activityMapper, times(2)).selectById(ACTIVITY_ID);
+    }
+
+    @Test
+    void executeSeckill_shouldFastFailWithoutCallingLuaWhenSnapshotPathMismatches() {
+        stubSnapshot();
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> seckillService.executeSeckill(ITEM_ID, "wrong-path")
+        );
+
+        assertEquals(ResultStatus.SECKILL_FAIL, exception.getStatus());
+        verify(redisStateService, never()).reserve(any(), any(), any(), any(), any(), any(), anyLong());
     }
 
     @Test

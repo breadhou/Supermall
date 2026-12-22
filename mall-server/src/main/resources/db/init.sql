@@ -22,7 +22,8 @@ CREATE TABLE user (
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     UNIQUE KEY uk_username (username),
-    UNIQUE KEY uk_phone (phone)
+    UNIQUE KEY uk_phone (phone),
+    KEY idx_status_created (status, created_at, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户表';
 
 CREATE TABLE address (
@@ -37,7 +38,8 @@ CREATE TABLE address (
     is_default  TINYINT      NOT NULL DEFAULT 0 COMMENT '1=默认地址',
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
-    KEY idx_user_id (user_id)
+    KEY idx_user_id (user_id),
+    KEY idx_user_default_id (user_id, is_default, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='收货地址';
 
 -- =============================================
@@ -65,7 +67,9 @@ CREATE TABLE product (
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     KEY idx_category_id (category_id),
-    KEY idx_merchant_id (merchant_id)
+    KEY idx_merchant_id (merchant_id),
+    KEY idx_status_category_created (status, category_id, created_at),
+    KEY idx_merchant_status_created (merchant_id, status, created_at, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='商品SPU';
 
 CREATE TABLE product_sku (
@@ -90,7 +94,8 @@ CREATE TABLE review (
     created_at  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     KEY idx_product_id (product_id),
-    KEY idx_user_id (user_id)
+    KEY idx_user_id (user_id),
+    KEY idx_product_created (product_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='商品评价';
 
 -- =============================================
@@ -119,7 +124,9 @@ CREATE TABLE `order` (
     UNIQUE KEY uk_order_no (order_no),
     KEY idx_user_id (user_id),
     KEY idx_status (status),
-    KEY idx_created_at (created_at)
+    KEY idx_created_at (created_at),
+    KEY idx_user_status_created (user_id, status, created_at),
+    KEY idx_user_created (user_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='订单表';
 
 CREATE TABLE order_item (
@@ -129,7 +136,8 @@ CREATE TABLE order_item (
     price    DECIMAL(10,2) NOT NULL COMMENT '下单时的价格快照',
     quantity INT           NOT NULL COMMENT '数量',
     PRIMARY KEY (id),
-    KEY idx_order_id (order_id)
+    KEY idx_order_id (order_id),
+    KEY idx_order_sku (order_id, sku_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='订单明细';
 
 CREATE TABLE refund (
@@ -215,6 +223,8 @@ CREATE TABLE user_coupon (
     PRIMARY KEY (id),
     KEY idx_user_id (user_id),
     KEY idx_coupon_id (coupon_id),
+    KEY idx_status_id (status, id),
+    KEY idx_user_status_created (user_id, status, created_at),
     UNIQUE KEY uk_user_coupon (user_id, coupon_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户优惠券';
 

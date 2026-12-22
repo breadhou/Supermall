@@ -3,10 +3,16 @@ package com.mall.infra.redis;
 import cn.hutool.core.convert.Convert;
 import cn.hutool.json.JSONUtil;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -16,6 +22,8 @@ import java.util.concurrent.TimeUnit;
 @Component
 @RequiredArgsConstructor
 public class RedisService {
+
+    private static final int DELETE_SCAN_BATCH_SIZE = 500;
 
     private final StringRedisTemplate stringRedisTemplate;
 
@@ -44,8 +52,27 @@ public class RedisService {
                 || clazz.isEnum();
     }
 
+    private String serializeValue(Object value) {
+        if (value instanceof CharSequence || (value != null && isScalarType(value.getClass()))) {
+            return String.valueOf(value);
+        }
+        return JSONUtil.toJsonStr(value);
+    }
+
     public String get(String key) {
         return stringRedisTemplate.opsForValue().get(key);
+    }
+
+    public List<String> multiGet(Collection<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> values = stringRedisTemplate.opsForValue().multiGet(keys);
+        return values == null ? Collections.emptyList() : values;
+    }
+
+    public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
+        return stringRedisTemplate.execute(script, keys, args);
     }
 
     /**
@@ -71,13 +98,18 @@ public class RedisService {
 
     public <T> void set(KeyPrefix prefix, String key, T value) {
         String realKey = prefix.getPrefix() + key;
-        String str = JSONUtil.toJsonStr(value);
+        String str = serializeValue(value);
         int seconds = prefix.expireSeconds();
         if (seconds > 0) {
             stringRedisTemplate.opsForValue().set(realKey, str, seconds, TimeUnit.SECONDS);
         } else {
             stringRedisTemplate.opsForValue().set(realKey, str);
         }
+    }
+
+    public <T> void set(KeyPrefix prefix, String key, T value, long timeout, TimeUnit unit) {
+        String realKey = prefix.getPrefix() + key;
+        stringRedisTemplate.opsForValue().set(realKey, serializeValue(value), timeout, unit);
     }
 
     public void set(String key, String value) {
@@ -90,12 +122,12 @@ public class RedisService {
 
     /** Write a JSON/scalar value using a complete Redis key. */
     public <T> void setValue(String key, T value) {
-        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(value));
+        stringRedisTemplate.opsForValue().set(key, serializeValue(value));
     }
 
     /** Write a JSON/scalar value using a complete Redis key and TTL. */
     public <T> void setValue(String key, T value, long timeout, TimeUnit unit) {
-        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(value), timeout, unit);
+        stringRedisTemplate.opsForValue().set(key, serializeValue(value), timeout, unit);
     }
 
     // ---- exists ----
@@ -116,11 +148,25 @@ public class RedisService {
         stringRedisTemplate.delete(key);
     }
 
-    // 按前缀批量删除
+    // 按前缀批量删除（基于 SCAN + UNLINK，避免 KEYS 阻塞主线程）
     public void deleteByPrefix(KeyPrefix prefix) {
-        Set<String> keys = stringRedisTemplate.keys(prefix.getPrefix() + "*");
-        if (keys != null && !keys.isEmpty()) {
-            stringRedisTemplate.delete(keys);
+        String pattern = prefix.getPrefix() + "*";
+        ScanOptions options = ScanOptions.scanOptions().match(pattern).count(DELETE_SCAN_BATCH_SIZE).build();
+        List<String> batch = new ArrayList<>(DELETE_SCAN_BATCH_SIZE);
+        try (Cursor<String> cursor = stringRedisTemplate.scan(options)) {
+            if (cursor == null) {
+                return;
+            }
+            while (cursor.hasNext()) {
+                batch.add(cursor.next());
+                if (batch.size() >= DELETE_SCAN_BATCH_SIZE) {
+                    stringRedisTemplate.unlink(batch);
+                    batch.clear();
+                }
+            }
+        }
+        if (!batch.isEmpty()) {
+            stringRedisTemplate.unlink(batch);
         }
     }
 

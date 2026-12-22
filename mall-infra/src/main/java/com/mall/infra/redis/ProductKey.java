@@ -20,6 +20,12 @@ public class ProductKey extends BasePrefix {
     /** 商品详情缓存（含 SKU 列表），60 秒过期 */
     public static final ProductKey detail = new ProductKey(60, "mall:product:detail:");
 
+    /** 商品分类树缓存，300 秒过期 */
+    public static final ProductKey categoryTree = new ProductKey(300, "mall:product:category:tree:");
+
+    /** SKU 缓存，60 秒过期 */
+    public static final ProductKey sku = new ProductKey(60, "mall:product:sku:");
+
     private ProductKey(int expireSeconds, String prefix) {
         super(expireSeconds, prefix);
     }

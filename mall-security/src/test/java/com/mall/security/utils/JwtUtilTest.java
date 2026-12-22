@@ -63,4 +63,21 @@ class JwtUtilTest {
         // 两个 Token 内容相同（都是同一个 userId），但签名时 iat 不同，所以字符串不同
         assertNotEquals(accessToken, refreshToken);
     }
+
+    @Test
+    void extractUserIdIfValidShouldReturnUserIdForValidToken() {
+        String token = JwtUtil.generateAccessToken(987654L);
+        assertEquals(987654L, JwtUtil.extractUserIdIfValid(token));
+    }
+
+    @Test
+    void extractUserIdIfValidShouldReturnNullForInvalidTokens() {
+        String token = JwtUtil.generateAccessToken(1L);
+        String tampered = token.substring(0, token.length() - 3) + "xxx";
+
+        assertNull(JwtUtil.extractUserIdIfValid(null));
+        assertNull(JwtUtil.extractUserIdIfValid(""));
+        assertNull(JwtUtil.extractUserIdIfValid("this.is.not.a.jwt"));
+        assertNull(JwtUtil.extractUserIdIfValid(tampered));
+    }
 }

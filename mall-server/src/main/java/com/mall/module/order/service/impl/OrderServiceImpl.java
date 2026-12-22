@@ -5,6 +5,8 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.enums.ResultStatus;
 import com.mall.common.exception.BusinessException;
 import com.mall.common.utils.SnowflakeIdUtil;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.coupon.entity.vo.CouponApplyResult;
 import com.mall.module.coupon.service.CouponService;
 import com.mall.module.order.entity.dto.CreateOrderDTO;
@@ -30,11 +32,19 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 @Service
@@ -58,11 +68,35 @@ public class OrderServiceImpl implements OrderService {
     @Autowired
     CouponService couponService;
 
+    @Autowired(required = false)
+    private RedisService redisService;
+
     @Override
     @Transactional
     public OrderVO createOrder(CreateOrderDTO dto) {
+        if (dto == null || dto.getItems() == null || dto.getItems().isEmpty()) {
+            throw new BusinessException(ResultStatus.PARAM_ERROR);
+        }
 
-        List<OrderItemVO> voList = new ArrayList<>();
+        // Merge duplicate skuIds and sort by skuId ASC to prevent AB-BA row-lock deadlocks.
+        Map<Long, Integer> qtyBySku = new TreeMap<>();
+        for (CreateOrderDTO.OrderItemDTO itemDTO : dto.getItems()) {
+            if (itemDTO == null || itemDTO.getSkuId() == null
+                    || itemDTO.getQuantity() == null || itemDTO.getQuantity() <= 0) {
+                throw new BusinessException(ResultStatus.PARAM_ERROR);
+            }
+            Integer existing = qtyBySku.get(itemDTO.getSkuId());
+            if (existing == null) {
+                qtyBySku.put(itemDTO.getSkuId(), itemDTO.getQuantity());
+            } else {
+                if (itemDTO.getQuantity() > Integer.MAX_VALUE - existing) {
+                    throw new BusinessException(ResultStatus.PARAM_ERROR);
+                }
+                qtyBySku.put(itemDTO.getSkuId(), existing + itemDTO.getQuantity());
+            }
+        }
+
+        List<OrderItemVO> voList = new ArrayList<>(qtyBySku.size());
         BigDecimal totalAmount = BigDecimal.ZERO;
         Long userId = UserContext.getUserId();
 
@@ -72,16 +106,36 @@ public class OrderServiceImpl implements OrderService {
             throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
         }
 
-        Long orderId = SnowflakeIdUtil.nextId();
-
-        for (CreateOrderDTO.OrderItemDTO itemDTO : dto.getItems()) {
-
-            Long skuId = itemDTO.getSkuId();
-            Integer quantity = itemDTO.getQuantity();
-
-            ProductSku sku = skuMapper.selectById(skuId);
-            if (sku == null) {
+        List<Long> sortedSkuIds = new ArrayList<>(qtyBySku.keySet());
+        List<ProductSku> skus = skuMapper.selectByIds(sortedSkuIds);
+        Map<Long, ProductSku> skuMap = new HashMap<>(sortedSkuIds.size());
+        if (skus != null) {
+            for (ProductSku sku : skus) {
+                if (sku != null) {
+                    skuMap.put(sku.getId(), sku);
+                }
+            }
+        }
+        for (Long skuId : sortedSkuIds) {
+            if (!skuMap.containsKey(skuId)) {
                 throw new BusinessException(ResultStatus.DATA_NOT_FOUND);
+            }
+        }
+
+        Long orderId = SnowflakeIdUtil.nextId();
+        Set<Long> productIds = new HashSet<>();
+
+        for (Map.Entry<Long, Integer> entry : qtyBySku.entrySet()) {
+            Long skuId = entry.getKey();
+            Integer quantity = entry.getValue();
+            ProductSku sku = skuMap.get(skuId);
+
+            int updated = skuMapper.decrementStock(skuId, quantity);
+            if (updated != 1) {
+                throw new BusinessException(ResultStatus.STOCK_NOT_ENOUGH);
+            }
+            if (sku.getProductId() != null) {
+                productIds.add(sku.getProductId());
             }
 
             OrderItem item = new OrderItem()
@@ -119,6 +173,8 @@ public class OrderServiceImpl implements OrderService {
 
         orderMapper.insert(order);
 
+        evictProductCaches(sortedSkuIds, productIds);
+
         OrderVO orderVO = new OrderVO();
         BeanUtils.copyProperties(order, orderVO);
         orderVO.setItems(voList);
@@ -146,19 +202,21 @@ public class OrderServiceImpl implements OrderService {
         // 2. 执行分页查询
         Page<Order> orderPage = orderMapper.selectPage(page, wrapper);
 
-        // 3. 批量查询每个订单的 itemCount，避免 N+1
+        // 3. 批量查询每个订单的 itemCount，避免 N+1 和全明细拉取
         List<Long> orderIds = orderPage.getRecords().stream()
                 .map(Order::getId).toList();
 
-        // group by order_id，统计每个订单的明细行数
-        Map<Long, Long> itemCountMap = Map.of();
+        Map<Long, Long> itemCountMap = new HashMap<>();
         if (!orderIds.isEmpty()) {
-            LambdaQueryWrapper<OrderItem> countWrapper = new LambdaQueryWrapper<OrderItem>()
-                    .in(OrderItem::getOrderId, orderIds);
-            List<OrderItem> allItems = orderItemMapper.selectList(countWrapper);
-            // 按 orderId 分组计数
-            itemCountMap = allItems.stream()
-                    .collect(Collectors.groupingBy(OrderItem::getOrderId, Collectors.counting()));
+            List<OrderItemMapper.OrderItemCount> counts = orderItemMapper.countByOrderIds(orderIds);
+            if (counts != null) {
+                for (OrderItemMapper.OrderItemCount count : counts) {
+                    if (count != null && count.getOrderId() != null) {
+                        itemCountMap.put(count.getOrderId(),
+                                count.getItemCount() == null ? 0L : count.getItemCount());
+                    }
+                }
+            }
         }
 
         // 4. 转换为 OrderListVO 列表
@@ -194,9 +252,15 @@ public class OrderServiceImpl implements OrderService {
                         .eq(OrderItem::getOrderId, orderId)
         );
 
-        List<Long> skuIds = items.stream().map(OrderItem::getSkuId).toList();
-        Map<Long, ProductSku> skuMap = skuMapper.selectByIds(skuIds)
-                .stream().collect(Collectors.toMap(ProductSku::getId, s -> s));
+        List<Long> skuIds = items.stream()
+                .map(OrderItem::getSkuId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        Map<Long, ProductSku> skuMap = skuIds.isEmpty()
+                ? Map.of()
+                : skuMapper.selectByIds(skuIds).stream()
+                        .collect(Collectors.toMap(ProductSku::getId, s -> s, (a, b) -> a));
 
         for (OrderItem item : items) {
             OrderItemVO itemVO = new OrderItemVO();
@@ -222,17 +286,47 @@ public class OrderServiceImpl implements OrderService {
     public void cancelOrder(Long orderId) {
 
         Long userId = UserContext.getUserId();
-        Order order = orderMapper.selectById(orderId);
+        Order order = orderMapper.selectByIdForUpdate(orderId);
         if (order == null || !userId.equals(order.getUserId())) {
             throw new BusinessException(ResultStatus.ORDER_NOT_EXIST);
         }
 
-        if (!order.getStatus().equals("PENDING")) {
+        if (!"PENDING".equals(order.getStatus())) {
             throw new BusinessException(ResultStatus.ORDER_STATUS_ERROR);
         }
 
         order.setStatus("CANCELLED");
         orderMapper.updateById(order);
+
+        List<OrderItem> items = orderItemMapper.selectList(
+                new LambdaQueryWrapper<OrderItem>()
+                        .eq(OrderItem::getOrderId, orderId)
+        );
+        if (items != null && !items.isEmpty()) {
+            Map<Long, Integer> qtyBySku = new TreeMap<>();
+            for (OrderItem item : items) {
+                if (item != null && item.getSkuId() != null
+                        && item.getQuantity() != null && item.getQuantity() > 0) {
+                    qtyBySku.merge(item.getSkuId(), item.getQuantity(), Integer::sum);
+                }
+            }
+            for (Map.Entry<Long, Integer> entry : qtyBySku.entrySet()) {
+                skuMapper.incrementStock(entry.getKey(), entry.getValue());
+            }
+            if (redisService != null && !qtyBySku.isEmpty()) {
+                List<Long> skuIds = new ArrayList<>(qtyBySku.keySet());
+                List<ProductSku> skus = skuMapper.selectByIds(skuIds);
+                Set<Long> productIds = new HashSet<>();
+                if (skus != null) {
+                    for (ProductSku sku : skus) {
+                        if (sku != null && sku.getProductId() != null) {
+                            productIds.add(sku.getProductId());
+                        }
+                    }
+                }
+                evictProductCaches(skuIds, productIds);
+            }
+        }
 
         if (order.getCouponId() != null && couponService != null) {
             couponService.restoreCoupon(order.getCouponId());
@@ -241,10 +335,11 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    @Transactional
     public void confirmReceipt(Long orderId) {
 
         Long userId = UserContext.getUserId();
-        Order order = orderMapper.selectById(orderId);
+        Order order = orderMapper.selectByIdForUpdate(orderId);
         if (order == null || !userId.equals(order.getUserId())) {
             throw new BusinessException(ResultStatus.ORDER_NOT_EXIST);
         }
@@ -252,7 +347,7 @@ public class OrderServiceImpl implements OrderService {
         // Keep the original SHIPPED -> RECEIVED transition for compatibility.
         // When the logistics provider reports delivery, the order first moves
         // through DELIVERED and the user can still confirm receipt afterwards.
-        if (!order.getStatus().equals("SHIPPED") && !order.getStatus().equals("DELIVERED")) {
+        if (!"SHIPPED".equals(order.getStatus()) && !"DELIVERED".equals(order.getStatus())) {
             throw new BusinessException(ResultStatus.ORDER_STATUS_ERROR);
         }
 
@@ -262,17 +357,18 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    @Transactional
     public void requestRefund(Long orderId, RefundDTO dto) {
 
         Long userId = UserContext.getUserId();
-        Order order = orderMapper.selectById(orderId);
+        Order order = orderMapper.selectByIdForUpdate(orderId);
         if (order == null || !userId.equals(order.getUserId())) {
             throw new BusinessException(ResultStatus.ORDER_NOT_EXIST);
         }
 
-        if (!order.getStatus().equals("PAID")
-                && !order.getStatus().equals("DELIVERED")
-                && !order.getStatus().equals("RECEIVED")) {
+        if (!"PAID".equals(order.getStatus())
+                && !"DELIVERED".equals(order.getStatus())
+                && !"RECEIVED".equals(order.getStatus())) {
             throw new BusinessException(ResultStatus.ORDER_STATUS_ERROR);
         }
 
@@ -296,5 +392,43 @@ public class OrderServiceImpl implements OrderService {
 
     }
 
+    private void evictProductCaches(Collection<Long> skuIds, Collection<Long> productIds) {
+        if (redisService == null) {
+            return;
+        }
+        List<Long> skuSnapshot = skuIds == null ? List.of()
+                : skuIds.stream().filter(Objects::nonNull).distinct().toList();
+        List<Long> productSnapshot = productIds == null ? List.of()
+                : productIds.stream().filter(Objects::nonNull).distinct().toList();
+        if (skuSnapshot.isEmpty() && productSnapshot.isEmpty()) {
+            return;
+        }
+
+        // Defer Redis eviction until after commit so InnoDB locks are not held
+        // across network RTTs and concurrent readers cannot cache pre-commit data.
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    doEvictProductCaches(skuSnapshot, productSnapshot);
+                }
+            });
+        } else {
+            doEvictProductCaches(skuSnapshot, productSnapshot);
+        }
+    }
+
+    private void doEvictProductCaches(List<Long> skuSnapshot, List<Long> productSnapshot) {
+        try {
+            for (Long skuId : skuSnapshot) {
+                redisService.delete(ProductKey.sku, String.valueOf(skuId));
+            }
+            for (Long productId : productSnapshot) {
+                redisService.delete(ProductKey.detail, String.valueOf(productId));
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort cache eviction must never fail an order transaction.
+        }
+    }
 
 }

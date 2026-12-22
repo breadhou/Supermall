@@ -1,7 +1,10 @@
 package com.mall.module.product.service.impl;
 
+import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.mall.infra.redis.ProductKey;
+import com.mall.infra.redis.RedisService;
 import com.mall.module.product.entity.dto.ProductPageDTO;
 import com.mall.module.product.entity.po.Product;
 import com.mall.module.product.entity.po.ProductSku;
@@ -19,6 +22,7 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -33,6 +37,9 @@ class ProductServiceImplTest {
 
     @Mock
     private ProductSkuMapper skuMapper;
+
+    @Mock
+    private RedisService redisService;
 
     @InjectMocks
     private ProductServiceImpl productService;
@@ -160,6 +167,60 @@ class ProductServiceImplTest {
 
         assertNull(result);
         verify(skuMapper, never()).selectList(any());
+        verify(redisService).set(ProductKey.detail, "999", "__NULL__", 30L, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void detail_shouldReturnCachedVO_withoutHittingDatabase() {
+        ProductVO cached = new ProductVO();
+        cached.setId(1L);
+        cached.setName("缓存商品");
+        when(redisService.get(ProductKey.detail.getPrefix() + "1"))
+                .thenReturn(JSONUtil.toJsonStr(cached));
+
+        ProductVO result = productService.showDetail(1L);
+
+        assertNotNull(result);
+        assertEquals(1L, result.getId());
+        assertEquals("缓存商品", result.getName());
+        verify(productMapper, never()).selectById(anyLong());
+        verify(skuMapper, never()).selectList(any());
+    }
+
+    @Test
+    void detail_shouldReturnNullOnNullSentinel_withoutHittingDatabase() {
+        when(redisService.get(ProductKey.detail.getPrefix() + "999"))
+                .thenReturn("__NULL__");
+
+        ProductVO result = productService.showDetail(999L);
+
+        assertNull(result);
+        verify(productMapper, never()).selectById(anyLong());
+        verify(skuMapper, never()).selectList(any());
+    }
+
+    @Test
+    void detail_shouldFailOpen_whenRedisThrows() {
+        Product product = buildProduct(1L, "降级商品", 10L, "ON_SHELF");
+        when(redisService.get(ProductKey.detail.getPrefix() + "1"))
+                .thenThrow(new RuntimeException("redis down"));
+        when(productMapper.selectById(1L)).thenReturn(product);
+        when(skuMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(Collections.emptyList());
+
+        ProductVO result = productService.showDetail(1L);
+
+        assertNotNull(result);
+        assertEquals("降级商品", result.getName());
+    }
+
+    @Test
+    void productPageDTO_shouldClampPageNumAndPageSize() {
+        ProductPageDTO dto = new ProductPageDTO();
+        dto.setPageNum(-1);
+        dto.setPageSize(500);
+
+        assertEquals(1, dto.getPageNum());
+        assertEquals(200, dto.getPageSize());
     }
 
     @Test

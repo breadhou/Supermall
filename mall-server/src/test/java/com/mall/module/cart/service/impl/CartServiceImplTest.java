@@ -21,6 +21,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -90,13 +91,7 @@ class CartServiceImplTest {
         dto.setQuantity(2);
 
         when(productSkuMapper.selectById(SKU_ID)).thenReturn(mockSku);
-        when(cartItemMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(null);
-
-        CartItem savedItem = new CartItem()
-                .setId(9001L)
-                .setUserId(USER_ID)
-                .setSkuId(SKU_ID)
-                .setQuantity(2);
+        when(cartItemMapper.incrementQuantity(USER_ID, SKU_ID, 2)).thenReturn(0);
 
         doAnswer(inv -> {
             CartItem item = inv.getArgument(0);
@@ -113,6 +108,7 @@ class CartServiceImplTest {
         assertEquals("128GB/黑色", result.getSpecs());
         assertEquals(new BigDecimal("6999.00"), result.getPrice());
 
+        verify(cartItemMapper).incrementQuantity(USER_ID, SKU_ID, 2);
         verify(cartItemMapper).insert(any(CartItem.class));
     }
 
@@ -124,20 +120,52 @@ class CartServiceImplTest {
         dto.setSkuId(SKU_ID);
         dto.setQuantity(3);
 
-        CartItem existing = new CartItem()
+        CartItem updated = new CartItem()
                 .setId(8001L)
                 .setUserId(USER_ID)
                 .setSkuId(SKU_ID)
-                .setQuantity(2);
+                .setQuantity(5);
 
         when(productSkuMapper.selectById(SKU_ID)).thenReturn(mockSku);
-        when(cartItemMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(existing);
+        when(cartItemMapper.incrementQuantity(USER_ID, SKU_ID, 3)).thenReturn(1);
+        when(cartItemMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(updated);
 
         var result = cartService.addItem(dto);
 
         assertEquals(5, result.getQuantity());
-        verify(cartItemMapper).updateById(existing);
+        verify(cartItemMapper).incrementQuantity(USER_ID, SKU_ID, 3);
+        verify(cartItemMapper, never()).updateById(any(CartItem.class));
         verify(cartItemMapper, never()).insert(any(CartItem.class));
+    }
+
+    // ==================== 并发首次加购冲突恢复 ====================
+
+    @Test
+    void addItem_shouldRecoverFromDuplicateKeyException_whenConcurrentFirstInsert() {
+        AddCartItemDTO dto = new AddCartItemDTO();
+        dto.setSkuId(SKU_ID);
+        dto.setQuantity(2);
+
+        CartItem merged = new CartItem()
+                .setId(8001L)
+                .setUserId(USER_ID)
+                .setSkuId(SKU_ID)
+                .setQuantity(4);
+
+        when(productSkuMapper.selectById(SKU_ID)).thenReturn(mockSku);
+        when(cartItemMapper.incrementQuantity(USER_ID, SKU_ID, 2))
+                .thenReturn(0)
+                .thenReturn(1);
+        when(cartItemMapper.insert(any(CartItem.class)))
+                .thenThrow(new DuplicateKeyException("uk_user_sku"));
+        when(cartItemMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(merged);
+
+        var result = cartService.addItem(dto);
+
+        assertEquals(8001L, result.getId());
+        assertEquals(4, result.getQuantity());
+        verify(cartItemMapper, times(2)).incrementQuantity(USER_ID, SKU_ID, 2);
+        verify(cartItemMapper).insert(any(CartItem.class));
     }
 
     // ==================== SKU 不存在 ====================

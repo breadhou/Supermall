@@ -28,6 +28,10 @@ public interface SeckillItemMapper extends BaseMapper<SeckillItem> {
     @Select("SELECT SUM(stock) FROM seckill_stock_bucket WHERE item_id = #{itemId}")
     Optional<Integer> bucketStockTotal(@Param("itemId") Long itemId);
 
+    /** Returns the number of configured stock buckets, or 0 for legacy single-row stock. */
+    @Select("SELECT COUNT(*) FROM seckill_stock_bucket WHERE item_id = #{itemId}")
+    int bucketCount(@Param("itemId") Long itemId);
+
     @Update("""
             UPDATE seckill_stock_bucket SET stock = stock - #{quantity}
             WHERE item_id = #{itemId} AND bucket_no = #{bucketNo} AND stock >= #{quantity}

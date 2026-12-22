@@ -33,15 +33,13 @@ public class JwtAuthFilter extends OncePerRequestFilter {  // OncePerRequestFilt
         if (header != null && header.startsWith("Bearer ")) {
             String token = header.substring(7);  // 去掉 "Bearer " 前缀，剩下的就是 Token
 
-            // 3. 验证 Token 是否有效（签名正确 + 未过期）
-            if (JwtUtil.validate(token)) {
-                // 4. 从 Token 中解析出 userId
-                Long userId = JwtUtil.getUserId(token);
-
-                // 5. 存入 UserContext，业务代码直接 UserContext.getUserId() 就能拿到
+            // 3. 解析并验证 Token 一次，有效时拿到 userId
+            Long userId = JwtUtil.extractUserIdIfValid(token);
+            if (userId != null) {
+                // 4. 存入 UserContext，业务代码直接 UserContext.getUserId() 就能拿到
                 UserContext.setUserId(userId);
 
-                // 6. 构建认证对象，写入 Spring Security 上下文
+                // 5. 构建认证对象，写入 Spring Security 上下文
                 //    Spring Security 用它判断"当前请求是否已认证"
                 UsernamePasswordAuthenticationToken auth =
                         new UsernamePasswordAuthenticationToken(userId, null, Collections.emptyList());
@@ -49,10 +47,11 @@ public class JwtAuthFilter extends OncePerRequestFilter {  // OncePerRequestFilt
             }
         }
 
-        // 7. 放行请求，交给下一个过滤器或 Controller 处理
-        filterChain.doFilter(request, response);
-
-        // 8. 请求结束，清除 ThreadLocal，防止内存泄漏
-        UserContext.clear();
+        // 6. 放行请求，交给下一个过滤器或 Controller 处理；确保异常时也清理 ThreadLocal
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            UserContext.clear();
+        }
     }
 }
